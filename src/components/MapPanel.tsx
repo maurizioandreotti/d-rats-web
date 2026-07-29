@@ -6,8 +6,112 @@ import { useStationStore } from '../store/station-store'
 import { useConfigStore } from '../store/config-store'
 import { StationStatus } from '../types'
 import { toMaidenhead } from '../engine/gps'
+import { toMaidenhead as toMaidenheadFormat } from '../utils/format'
 
-const ownIcon = (callsign: string) => new L.DivIcon({
+// Maidenhead grid overlay - draws field/square grid lines and labels
+function MaidenheadGrid() {
+  const map = useMap()
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const draw = () => {
+      const size = map.getSize()
+      canvas.width = size.x * window.devicePixelRatio
+      canvas.height = size.y * window.devicePixelRatio
+      canvas.style.width = `${size.x}px`
+      canvas.style.height = `${size.y}px`
+      ctx.scale(window.devicePixelRatio, window.devicePixelRatio)
+
+      const bounds = map.getBounds()
+      const zoom = map.getZoom()
+
+      // Clear
+      ctx.clearRect(0, 0, size.x, size.y)
+
+      // Grid parameters: field (20°x10°), square (2°x1°), subsquare (5'x2.5')
+      // Draw fields at zoom < 6, squares at zoom < 9, subsquares at zoom >= 9
+      let lonStep: number, latStep: number, labelStep: number, showLabels: boolean
+      if (zoom < 6) {
+        lonStep = 20; latStep = 10; labelStep = 1; showLabels = true
+      } else if (zoom < 9) {
+        lonStep = 2; latStep = 1; labelStep = 1; showLabels = true
+      } else {
+        lonStep = 5/60; latStep = 2.5/60; labelStep = 12; showLabels = zoom >= 11
+      }
+
+      const lonStart = Math.floor(bounds.getWest() / lonStep) * lonStep
+      const lonEnd = Math.ceil(bounds.getEast() / lonStep) * lonStep
+      const latStart = Math.floor(bounds.getSouth() / latStep) * latStep
+      const latEnd = Math.ceil(bounds.getNorth() / latStep) * latStep
+
+      ctx.strokeStyle = zoom < 6 ? 'rgba(255,255,255,0.3)' : 'rgba(255,255,255,0.2)'
+      ctx.lineWidth = zoom < 6 ? 2 : 1
+      ctx.fillStyle = 'rgba(255,255,255,0.9)'
+      ctx.font = '10px monospace'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+
+      // Draw longitude lines
+      for (let lon = lonStart; lon <= lonEnd; lon += lonStep) {
+        const pts = []
+        for (let lat = latStart; lat <= latEnd; lat += Math.max(latStep, 0.1)) {
+          const p = map.latLngToContainerPoint([lat, lon])
+          pts.push(p)
+        }
+        if (pts.length > 1) {
+          ctx.beginPath()
+          ctx.moveTo(pts[0].x, pts[0].y)
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y)
+          ctx.stroke()
+        }
+      }
+
+      // Draw latitude lines
+      for (let lat = latStart; lat <= latEnd; lat += latStep) {
+        const pts = []
+        for (let lon = lonStart; lon <= lonEnd; lon += Math.max(lonStep, 0.1)) {
+          const p = map.latLngToContainerPoint([lat, lon])
+          pts.push(p)
+        }
+        if (pts.length > 1) {
+          ctx.beginPath()
+          ctx.moveTo(pts[0].x, pts[0].y)
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y)
+          ctx.stroke()
+        }
+      }
+
+      // Draw labels at grid intersections (every labelStep)
+      if (showLabels) {
+        for (let lon = lonStart; lon <= lonEnd; lon += lonStep * labelStep) {
+          for (let lat = latStart; lat <= latEnd; lat += latStep * labelStep) {
+            const center = map.latLngToContainerPoint([lat, lon])
+            // Only label if center is visible on screen
+            if (center.x >= 0 && center.x <= size.x && center.y >= 0 && center.y <= size.y) {
+              const grid = toMaidenheadFormat(lat, lon)
+              ctx.fillText(grid, center.x, center.y)
+            }
+          }
+        }
+      }
+    }
+
+    map.on('moveend zoomend resize', draw)
+    draw()
+    return () => { map.off('moveend zoomend resize', draw) }
+  }, [map])
+
+  return <canvas ref={canvasRef} className="maidenhead-grid" style={{position: 'absolute', top: 0, left: 0, pointerEvents: 'none'}} />
+}
+
+// Need to import useMap and useEffect
+import { useMap } from 'react-leaflet'
+import { useEffect, useRef, useCallback } from 'react'
   html: `<div style="display:flex;flex-direction:column;align-items:center;"><div style="background:var(--accent);width:16px;height:16px;border-radius:50%;border:3px solid white;box-shadow:0 1px 4px rgba(0,0,0,0.4);"></div><span style="margin-top:2px;padding:1px 4px;font-size:10px;font-weight:700;color:#fff;background:rgba(0,0,0,0.55);border-radius:3px;white-space:nowrap;line-height:1.3;">${callsign}</span></div>`,
   iconSize: [28, 44],
   iconAnchor: [14, 32],

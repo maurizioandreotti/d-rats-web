@@ -14,6 +14,8 @@ Port the D-RATS GTK desktop application to a browser-based PWA using React + Typ
   - Hosting: Aruba shared hosting; FTPS `ftp.innovationengineering.it:990` (implicit TLS); document root is the folder `/www.innovationengineering.it`
   - The PWA is deployed on `innwww` as the `d-rats-web` subfolder → `https://www.innovationengineering.it/d-rats-web/`, which is why `vite.config.ts` sets `base: '/d-rats-web/'`
   - Deploy script (outside the repo): `/Users/maurizio/Documents/lavoro/sito innovation engineering/deploy_d_rat.py` — creates the `d-rats-web/` folder and uploads `dist/` only; never use `deploy_ftp.py`, which wipes the whole remote site
+  - **Version**: the patch number in `package.json` is increased for **every change deployed to innwww** (`0.1.2` → `0.1.3` …), because the only way to know which build a test machine is running is the number the Info panel shows — and it comes from `package.json`, so the number on screen is the number committed for that build
+  - `public/.htaccess` sets `Cache-Control: no-cache` for `index.html` on innwww. Apache sends no cache header for the document by default, so Chrome keeps serving the previous `index.html` from its disk cache and a plain reload runs the old bundle even when the deploy is live (observed on both test machines on 2026-11-28). A hard reload is still needed to escape the service worker's own copy.
 
 ## Architecture
 

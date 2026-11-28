@@ -783,6 +783,13 @@
   text-transform: capitalize;
 }
 
+/* Explains *why* a row is stuck at 0% — the state name alone cannot tell a
+   block lost on the air from an answer that never arrives. */
+.transfer-hint {
+  color: var(--text-muted);
+  text-transform: none;
+}
+
 /* ---------- File Explorer (Local/Remote) ---------- */
 .file-explorer {
   display: flex;

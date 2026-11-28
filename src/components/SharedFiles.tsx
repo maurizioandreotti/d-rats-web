@@ -72,7 +72,10 @@ export function SharedFiles({ fileRef, station }: SharedFilesProps) {
       addTransfer({ id, sessionId: -1, filename: filename!, size: data.byteLength, transferred: 0, direction: 'send', state: 'negotiating', station, timestamp: Date.now() })
       await fileRef.current.sendFile(filename!, data, station, (sessionId, compressedSize) => {
         console.log('[SharedFiles] onSessionId:', { sessionId, compressedSize, id })
-        updateTransfer(id!, { sessionId, size: compressedSize, state: 'awaiting-response' })
+        // Only the session id and the compressed size are known at this point.
+        // The phase is reported by the engine, so the row cannot claim the peer
+        // has answered before anything has been acknowledged.
+        updateTransfer(id!, { sessionId, ...(compressedSize !== undefined ? { size: compressedSize } : {}) })
       })
     } catch (err) {
       if (id) updateTransfer(id, { state: 'error', timestamp: Date.now() })

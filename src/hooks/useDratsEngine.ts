@@ -193,6 +193,10 @@ export function useDratsEngine() {
         type: 'frame',
       })
     })
+    fileTransfer.setOnPhase((sessionId, phase) => {
+      const existing = useFileStore.getState().transfers.find((t) => t.sessionId === sessionId)
+      if (existing) updateTransfer(existing.id, { state: phase, timestamp: Date.now() })
+    })
     fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs, reason) => {
       useEventStore.getState().addEvent({
         time: Date.now(),
@@ -245,7 +249,8 @@ export function useDratsEngine() {
     rpc.setOnPullSend((filename, size, station) => {
       const id = crypto.randomUUID()
       addTransfer({ id, sessionId: -1, filename, size, transferred: 0, direction: 'send', state: 'negotiating', station, timestamp: Date.now() })
-      return (sessionId, compressedSize) => updateTransfer(id, { sessionId, state: 'awaiting-response', ...(compressedSize !== undefined ? { size: compressedSize } : {}) })
+      return (sessionId, compressedSize) =>
+        updateTransfer(id, { sessionId, ...(compressedSize !== undefined ? { size: compressedSize } : {}) })
     })
     rpc.setOnPullSendError((filename, station, err) => {
       useEventStore.getState().addEvent({

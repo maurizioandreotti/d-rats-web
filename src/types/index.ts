@@ -69,7 +69,14 @@ export interface FileTransferItem {
   size: number
   transferred: number
   direction: 'send' | 'receive'
-  state: 'negotiating' | 'offer' | 'awaiting-response' | 'transferring' | 'complete' | 'error'
+  state:
+    | 'negotiating'
+    | 'offer'
+    | 'offer-unacked'
+    | 'awaiting-response'
+    | 'transferring'
+    | 'complete'
+    | 'error'
   station: string
   timestamp: number
 }

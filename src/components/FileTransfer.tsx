@@ -141,7 +141,17 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
             </div>
             <div className="transfer-state">
               {t.state}
-              {(t.state === 'negotiating' || t.state === 'transferring' || t.state === 'offer' || t.state === 'awaiting-response') && (
+              {t.state === 'negotiating' && t.sessionId === -1 && (
+                <span className="transfer-hint">session not established yet</span>
+              )}
+              {t.state === 'offer-unacked' && t.transferred === 0 && (
+                <span className="transfer-hint">the peer has not received the offer block</span>
+              )}
+              {(t.state === 'negotiating' ||
+                t.state === 'transferring' ||
+                t.state === 'offer' ||
+                t.state === 'offer-unacked' ||
+                t.state === 'awaiting-response') && (
                 <button className="btn btn-danger-outline btn-sm" onClick={() => handleAbort(t.id, t.sessionId)}>
                   Stop
                 </button>

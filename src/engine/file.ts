@@ -37,6 +37,10 @@ export type FileTransferNoAckCallback = (
   // 'empty_ack' is recoverable by sending the block again.
   reason: 'empty_ack' | 'silent',
 ) => void
+// The two points of the send handshake a stalled transfer can be stuck at, in
+// order: the offer block not acknowledged, then the peer's answer not arriving.
+// Reporting only these two keeps the UI from presenting them as one state.
+export type FileTransferPhaseCallback = (sessionId: number, phase: 'offer-unacked' | 'awaiting-response') => void
 
 // An ACK is a real answer even when it acks nothing (the reference logs
 // "Sending NAK for block %i" but never puts a NAK on the wire — the payload is
@@ -47,7 +51,18 @@ interface AckInbox {
   frameSeen: boolean
 }
 
-type TransferPhase = 'awaiting-offer' | 'awaiting-accept' | 'awaiting-response' | 'transferring' | 'complete' | 'failed'
+// 'offer-unacked' is the sender waiting for the offer block itself to be
+// acknowledged; 'awaiting-response' is the sender after that ack, waiting for
+// the peer's "OK". They are different failures and must not look the same in
+// the UI: on a lossy link the first is far more common, and both show 0%.
+type TransferPhase =
+  | 'offer-unacked'
+  | 'awaiting-offer'
+  | 'awaiting-accept'
+  | 'awaiting-response'
+  | 'transferring'
+  | 'complete'
+  | 'failed'
 
 interface TransferState {
   sessionId: number
@@ -82,6 +97,7 @@ export class FileTransferEngine {
   private onOffer: FileOfferCallback | null = null
   private onDrop: FileTransferDropCallback | null = null
   private onNoAck: FileTransferNoAckCallback | null = null
+  private onPhase: FileTransferPhaseCallback | null = null
   // Acks/replies can arrive before the code that's about to wait for them
   // gets a chance to register a waiter (the peer may process and respond to
   // a request within the same synchronous callback chain that sent it). Both
@@ -144,6 +160,13 @@ export class FileTransferEngine {
     this.onNoAck = cb
   }
 
+  // Reports the two send-handshake states separately, so a transfer that sits at
+  // 0% can be told apart from one that is waiting for the peer's answer: the
+  // first is a block lost on the air, the second is an answer that never arrives.
+  setOnPhase(cb: FileTransferPhaseCallback): void {
+    this.onPhase = cb
+  }
+
   async handleIncoming(frame: DDT2Frame): Promise<void> {
     const { sessionId, type, seq } = frame.header
     const state = this.activeTransfers.get(sessionId)
@@ -185,7 +208,11 @@ export class FileTransferEngine {
         return
       }
 
-      if (state.phase === 'awaiting-response') {
+      // The peer's "OK"/"RESUME" answer travels as a data block. It can arrive
+      // while we are still waiting for the offer block to be acknowledged, so
+      // both phases must record it — otherwise a fast peer's answer would be
+      // dropped and the transfer would time out even though it was answered.
+      if (state.phase === 'awaiting-response' || state.phase === 'offer-unacked') {
         this.pendingReplies.set(sessionId, new Uint8Array(frame.data))
         const waiter = this.dataWaiters.get(sessionId)
         if (waiter) {
@@ -500,7 +527,7 @@ export class FileTransferEngine {
       totalSize: compressed.byteLength,
       originalSize: data.byteLength,
       direction: 'send',
-      phase: 'awaiting-response',
+      phase: 'offer-unacked',
       oseq: 0,
       chunks: [],
       decodedData: null,
@@ -511,6 +538,7 @@ export class FileTransferEngine {
       receivedBytes: 0,
     }
     this.activeTransfers.set(sessionId, state)
+    this.onPhase?.(sessionId, 'offer-unacked')
 
     const filenameBytes = new TextEncoder().encode(filename)
     const offer = new Uint8Array(4 + filenameBytes.length)
@@ -519,7 +547,12 @@ export class FileTransferEngine {
 
     console.log('[sendFile] sending offer', { sessionId })
     await this.sendReliable(state, [offer])
-    console.log('[sendFile] offer sent, waiting for response')
+    // Reaching here means the peer acknowledged the offer block, so anything
+    // still missing is its answer, not the offer. Before this point the two must
+    // not be reported as the same state.
+    state.phase = 'awaiting-response'
+    this.onPhase?.(sessionId, 'awaiting-response')
+    console.log('[sendFile] offer acked, waiting for response')
 
     const response = await this.waitForData(sessionId, FILE_OFFER_RESPONSE_TIMEOUT_MS)
     if (!response) {

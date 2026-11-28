@@ -1,0 +1,122 @@
+// @vitest-environment jsdom
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react'
+import { StationsList } from './StationsList'
+import { useConfigStore } from '../store/config-store'
+import { usePortStore } from '../store/port-store'
+import { usePingStore } from '../store/ping-store'
+import { useStationStore } from '../store/station-store'
+import type { ChatEngine } from '../engine/chat'
+import type { SessionManager } from '../engine/session-mgr'
+import type { DDT2Frame } from '../types'
+
+// The stores use zustand's persist middleware and this environment has no usable
+// localStorage, so give the persist layer an in-memory one before the stores load.
+vi.hoisted(() => {
+  if (typeof globalThis.localStorage?.setItem !== 'function') {
+    const data = new Map<string, string>()
+    globalThis.localStorage = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => data.set(key, value),
+      removeItem: (key: string) => data.delete(key),
+      clear: () => data.clear(),
+      key: (index: number) => Array.from(data.keys())[index] ?? null,
+      get length() {
+        return data.size
+      },
+    } as unknown as Storage
+  }
+})
+
+// Only the two methods the toolbar calls are needed; the engines themselves are
+// not constructed, so no serial port or transport is involved.
+const sendPing = vi.fn(async (_dest: string, _data?: string, _portName?: string) => {})
+const outgoing = vi.fn(async (_frame: DDT2Frame, _portName?: string) => {})
+const getStation = () => 'IZ2LXI'
+
+const chatRef = { current: { sendPing } as unknown as ChatEngine }
+const sessionMgrRef = { current: { outgoing, getStation } as unknown as SessionManager }
+
+function renderPanel() {
+  render(<StationsList chatRef={chatRef} sessionMgrRef={sessionMgrRef} />)
+}
+
+function setPorts(names: string[]) {
+  const config = useConfigStore.getState().config
+  useConfigStore.setState({
+    config: {
+      ...config,
+      ports: names.map((name) => ({
+        ...config.ports[0]!,
+        name,
+        type: 'serial',
+        settings: '9600',
+        serial: undefined,
+        ratflector: undefined,
+      })),
+    },
+  })
+}
+
+describe('StationsList toolbar', () => {
+  beforeEach(() => {
+    sendPing.mockClear()
+    outgoing.mockClear()
+    useStationStore.getState().clearStations()
+    usePingStore.getState().clearPings()
+    usePortStore.setState({ statuses: {} })
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('sends a CQCQCQ ping on each connected port', async () => {
+    setPorts(['Radio'])
+    usePortStore.setState({ statuses: { Radio: 'connected' } })
+    renderPanel()
+
+    fireEvent.click(screen.getByText('Ping All'))
+    await waitFor(() => expect(sendPing).toHaveBeenCalledTimes(1))
+    expect(sendPing.mock.calls[0]![0]).toBe('CQCQCQ')
+    expect(sendPing.mock.calls[0]![2]).toBe('Radio')
+    expect(usePingStore.getState().pings.some((p) => p.type === 'request')).toBe(true)
+  })
+
+  it('sends a position request on each connected port', async () => {
+    setPorts(['Radio'])
+    usePortStore.setState({ statuses: { Radio: 'connected' } })
+    renderPanel()
+
+    fireEvent.click(screen.getByText('Request All Pos'))
+    await waitFor(() => expect(outgoing).toHaveBeenCalledTimes(1))
+
+    const frame = outgoing.mock.calls[0]![0]!
+    expect(new TextDecoder().decode(frame.data)).toBe('position?')
+    expect(frame.header.destStation).toBe('CQCQCQ')
+    expect(usePingStore.getState().pings.some((p) => p.type === 'position_request')).toBe(true)
+  })
+
+  it('does not send anything when no port is connected', async () => {
+    setPorts(['Radio', 'RAT'])
+    usePortStore.setState({ statuses: { RAT: 'disconnected' } })
+    renderPanel()
+
+    fireEvent.click(screen.getByText('Ping All'))
+    fireEvent.click(screen.getByText('Request All Pos'))
+    // Give the handlers a chance to run before concluding nothing was sent.
+    await new Promise((r) => setTimeout(r, 700))
+    expect(sendPing).not.toHaveBeenCalled()
+    expect(outgoing).not.toHaveBeenCalled()
+  })
+
+  it('sends on every connected port, not just the first', async () => {
+    setPorts(['Radio', 'RAT'])
+    usePortStore.setState({ statuses: { Radio: 'connected', RAT: 'connected' } })
+    renderPanel()
+
+    fireEvent.click(screen.getByText('Ping All'))
+    await waitFor(() => expect(sendPing).toHaveBeenCalledTimes(2))
+    expect(sendPing.mock.calls.map((c) => c[2])).toEqual(['Radio', 'RAT'])
+  })
+})

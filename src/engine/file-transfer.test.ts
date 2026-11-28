@@ -18,6 +18,10 @@ function makeLinkedStation(callsign: string) {
 function link(
   a: ReturnType<typeof makeLinkedStation>,
   b: ReturnType<typeof makeLinkedStation>,
+  // Optional observer of every frame leaving a station, so a test can see what a
+  // peer actually put on the wire (an ACK that acks nothing looks identical to no
+  // answer at all if only the transfer outcome is checked).
+  observe?: (from: ReturnType<typeof makeLinkedStation>, frame: DDT2Frame) => void,
 ) {
   const route = (
     from: ReturnType<typeof makeLinkedStation>,
@@ -30,6 +34,8 @@ function link(
       // in tests while silently going nowhere against a real peer.
       const dest = frame.header.destStation
       if (dest !== to.sessionMgr.getStation() && dest !== 'CQCQCQ') return
+
+      observe?.(from, frame)
 
       await to.sessionMgr.incoming(frame)
       if (frame.header.sessionId !== SESSION_CONTROL) {
@@ -264,5 +270,33 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     stationA.fileTransfer.setOnPhase((_sessionId, phase) => acknowledged.push(phase))
     await stationA.fileTransfer.sendFile('ok.bin', new Uint8Array([1, 2, 3]), 'W1OOO')
     expect(acknowledged).toEqual(['offer-unacked', 'awaiting-response'])
+  }, 20000)
+
+  it('acknowledges the peer\'s answer block, which is what stops a real peer retransmitting it', async () => {
+    const stationA = makeLinkedStation('W1PPP')
+    const stationB = makeLinkedStation('W1QQQ')
+
+    const aAcks: number[][] = []
+    const bAnswerBlocks: number[] = []
+
+    link(stationA, stationB, (from, frame) => {
+      if (from === stationA && frame.header.type === 1) aAcks.push(Array.from(frame.data))
+      if (from === stationB && frame.header.type === 4) bAnswerBlocks.push(frame.header.seq)
+    })
+
+    const original = new Uint8Array([9, 8, 7, 6])
+    await stationA.fileTransfer.sendFile('ackme.bin', original, 'W1QQQ')
+
+    // The peer's "OK" is an ordinary data block, and B asks for its
+    // acknowledgement. A can only answer with a real ACK if it recorded that
+    // block as received — the reference keeps every received block in its
+    // received list regardless of which direction the session is running in. A
+    // sender that only treats the block as a reply, and never records it, answers
+    // with an empty ACK; the peer then retransmits its answer ten times and
+    // closes the session ("Too many retries").
+    expect(aAcks.some((ack) => ack.includes(0))).toBe(true)
+
+    // B was acked on the first request, so it had no reason to resend.
+    expect(bAnswerBlocks).toEqual([0])
   }, 20000)
 })

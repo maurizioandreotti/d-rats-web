@@ -50,7 +50,16 @@ export function SharedFiles({ fileRef, station }: SharedFilesProps) {
   )
 
   const handleDelete = useCallback(async () => {
-    for (const name of selected) await removeFile(name)
+    if (selected.size === 0) return
+
+    const names = [...selected]
+    const question =
+      names.length === 1
+        ? `Delete "${names[0]}" from the shared folder? This cannot be undone.`
+        : `Delete ${names.length} files from the shared folder? This cannot be undone.`
+    if (!window.confirm(question)) return
+
+    for (const name of names) await removeFile(name)
     setSelected(new Set())
   }, [selected, removeFile])
 

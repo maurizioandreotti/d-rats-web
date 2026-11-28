@@ -87,6 +87,12 @@ export function RemoteBrowser({
 
   const handleDelete = useCallback(async () => {
     if (!station || !selectedFile || !rpcRef.current) return
+
+    // The password prompt is not a confirmation: typing it is not the same as
+    // deciding to remove the file, and on a remote station the deletion happens
+    // on the peer's disk with nothing left to recover.
+    if (!window.confirm(`Delete "${selectedFile}" on ${station}? This cannot be undone.`)) return
+
     const password = window.prompt(`Password to delete "${selectedFile}" on ${station}:`)
     if (password === null) return
 

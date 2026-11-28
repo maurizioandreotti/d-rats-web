@@ -52,6 +52,7 @@ Port the D-RATS GTK desktop application to a browser-based PWA using React + Typ
 - `chat-store.ts` — Chat message history
 - `port-store.ts` — Port connection status
 - `ratflector-store.ts` — Ratflector-specific state
+- `ratflector-list-store.ts` — server list for the ratflector picker: upstream YAML plus a built-in offline fallback annotated with a TCP probe of 2026-11-28
 - `ping-store.ts` — Ping request/response log (chat pings + position requests)
 - `sniffer-store.ts` — Raw data capture for debugging
 - `local-files-store.ts` — Local file pane state (picked folder, cached listing) backed by `local-files.ts`
@@ -103,6 +104,16 @@ Raw frame: struct.pack("!BHBBHH8s8s", magic, seq, session, type, checksum, lengt
 - `ratflector-bridge.py` — asyncio WebSocket-to-TCP proxy
 - Connects to ratflector server (TCP) from browser via WebSocket
 - WSL2 issue: localhost proxy breaks WebSocket upgrades — use WSL2 VM IP directly
+- `connect()` rejects with the actual cause rather than a generic "bridge not reachable":
+  a `ws://` bridge is refused up front when the page is served over HTTPS (mixed content),
+  the bridge's `ERROR:` frame means the bridge was reached but the target is not, and a
+  close or a silent-but-closed socket before authentication is a failure, not "connected".
+  The browser never exposes why a WebSocket failed, so `onerror` can only name candidate causes.
+- Server list for the picker: upstream YAML (`ham-radio-software/ratflectors`, last commit 2023-06-20,
+  largely stale) with a built-in offline fallback carrying a TCP probe of 2026-11-28 — 4 of 7 hosts
+  answered on 9000, 2 timed out, 1 no longer resolves. `ref.d-rats.com`, the historical world-wide
+  ratflector, does not resolve, so it is no longer the default host (`sewx.ratflector.com` is).
+  Reachability shown in the UI is that point-in-time probe: a browser page cannot re-check it over TCP.
 
 ### Station Name Handling
 - `trimCallsign()` strips only tilde padding (0x7E) from 8-byte fields, matching the Python D-RATS decoder exactly — nulls/spaces are intentionally left untouched so a field that legitimately contains one isn't mangled
@@ -139,12 +150,13 @@ The Python project lives at `../d-rats/` for reference only:
 - ✅ RPC file list/pull/delete: two-pane Local/Remote file explorer matching D-RATS's `main_files.py` layout — Local pane lists a real picked folder (File System Access API, `local-files.ts`), Remote pane browses/pulls/deletes a heard station's shared files via RPC (tested against itself via `rpc.test.ts`; not yet tested against a real D-RATS Python peer). `RPCFileListJob`/`RPCPullFileJob`/`RPCDeleteFileJob` are implemented — form list/pull, position report, get-version, and check-mail RPC jobs are not. Not ported from D-RATS: the `delete_from` callsign allow-list (only the single shared password is enforced) and jpg/png `send_image()` preprocessing on upload
 - ✅ Position requests: "Request Position"/"Request All Pos" and any incoming position request/response now show up in the Pings panel (session id 7, ad-hoc — not part of the control-channel handshake). No auto-reply yet: sending a request currently just logs it — replying with `config.myPosition` would need to be wired up
 - ⏳ DDT2 frame receive from radio (needs testing with actual DDT2 data)
-- ⏳ Ratflector connectivity (blocked by WSL2 WebSocket issue)
+- ⏳ Ratflector connectivity (WSL2 localhost-proxy issue; from the deployed HTTPS page a public `wss://` bridge is needed — the app now states that instead of "bridge not reachable")
 - ⏳ File transfer resume (`RESUME:<offset>`) — always replies "OK", no partial-download persistence
 - ⏳ Shared-files list backing RPC file-list/pull is in-memory only — cleared on reload, unlike D-RATS's persisted folder
 
 ## Known Issues
 - Radio receive: station names may not decode if padding is not tilde (0x7E) — matches Python's own limitation, not TS-specific
 - WSL2 localhost proxy breaks WebSocket upgrades — use VM IP directly
+- From an HTTPS page an insecure `ws://` bridge is blocked as mixed content, and `localhost` is the visitor's machine: a real deploy needs a public `wss://` bridge (`ratflector-bridge.py` has no TLS)
 - Multi-byte UTF-8 truncation risk in padCallsign (unlikely for amateur callsigns)
 - The Local file pane's folder handle is remembered across reloads (IndexedDB), but Chromium requires a fresh user gesture ("Reconnect") to reconfirm permission after each reload — this is a browser security requirement, not something to work around

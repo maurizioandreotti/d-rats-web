@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { AppConfig } from '../types'
+import { DEFAULT_RATFLECTOR_HOST } from './ratflector-list-store'
 
 interface ConfigState {
   config: AppConfig
@@ -45,7 +46,7 @@ const DEFAULT_CONFIG: AppConfig = {
       raw: false,
       name: 'RAT',
       ratflector: {
-        host: 'ref.d-rats.com',
+        host: DEFAULT_RATFLECTOR_HOST,
         port: 9000,
         callsign: '',
         password: '',

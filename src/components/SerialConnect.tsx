@@ -1,7 +1,7 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useMemo } from 'react'
 import { useConfigStore } from '../store/config-store'
 import { usePortStore } from '../store/port-store'
-import { useRatflectorListStore } from '../store/ratflector-list-store'
+import { useRatflectorListStore, DEFAULT_RATFLECTOR_HOST, VERIFIED_AT } from '../store/ratflector-list-store'
 import type { PortConfig } from '../types'
 
 interface SerialConnectProps {
@@ -17,7 +17,7 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
   const [showAdd, setShowAdd] = useState(false)
   const [newType, setNewType] = useState<'serial' | 'ratflector'>('serial')
   const [newName, setNewName] = useState('')
-  const [newHost, setNewHost] = useState('ref.d-rats.com')
+  const [newHost, setNewHost] = useState(DEFAULT_RATFLECTOR_HOST)
   const [newPort, setNewPort] = useState('9000')
   const [newPass, setNewPass] = useState('')
   const [newBaud, setNewBaud] = useState('9600')
@@ -28,13 +28,28 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
   const ratflectorServers = useRatflectorListStore((s) => s.servers)
   const rfLoading = useRatflectorListStore((s) => s.loading)
   const rfError = useRatflectorListStore((s) => s.error)
+  const rfSource = useRatflectorListStore((s) => s.source)
   const fetchServers = useRatflectorListStore((s) => s.fetchServers)
 
   useEffect(() => {
-    if (showAdd && newType === 'ratflector' && ratflectorServers.length === 0 && !rfLoading && !rfError) {
+    // The built-in list is only a fallback: when the form is opened for a
+    // ratflector port, try to refresh it from upstream once. A failure keeps the
+    // built-in entries usable, so the picker still works offline.
+    if (showAdd && newType === 'ratflector' && !rfLoading && !rfError && rfSource === 'builtin') {
       fetchServers()
     }
-  }, [showAdd, newType, ratflectorServers.length, rfLoading, rfError, fetchServers])
+  }, [showAdd, newType, rfLoading, rfError, rfSource, fetchServers])
+
+  // Reachability is the result of a TCP probe on a fixed date, not a live check:
+  // a browser page cannot open a raw TCP socket, so it cannot re-verify a server.
+  // Sort so the servers that answered come first.
+  const sortedServers = useMemo(
+    () =>
+      [...ratflectorServers].sort(
+        (a, b) => Number(b.reachable ?? false) - Number(a.reachable ?? false),
+      ),
+    [ratflectorServers],
+  )
 
   const handleServerSelect = useCallback((name: string) => {
     setNewServerName(name)
@@ -84,13 +99,14 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
     setNewType(port.type)
     setNewName(port.name)
     setNewBaud(port.type === 'serial' ? port.settings : '9600')
-    setNewHost(port.ratflector?.host ?? 'ref.d-rats.com')
+    setNewHost(port.ratflector?.host ?? DEFAULT_RATFLECTOR_HOST)
     setNewPort(String(port.ratflector?.port ?? 9000))
     setNewPass(port.ratflector?.password ?? '')
     setNewBridgeUrl(port.ratflector?.bridgeUrl ?? 'ws://localhost:9001')
-    setNewServerName('')
+    // Preselect the list entry the saved host came from, so its probe marker shows.
+    setNewServerName(ratflectorServers.find((s) => s.hostname === port.ratflector?.host)?.name ?? '')
     setShowAdd(true)
-  }, [config.ports])
+  }, [config.ports, ratflectorServers])
 
   const cancelForm = useCallback(() => {
     setShowAdd(false)
@@ -232,9 +248,10 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
                   ) : rfLoading ? (
                     <option value="" disabled>Loading...</option>
                   ) : (
-                    ratflectorServers.map(s => (
+                    sortedServers.map((s) => (
                       <option key={s.name} value={s.name}>
                         {s.name} — {s.description}
+                        {s.reachable === true ? ' (probe ok)' : s.reachable === false ? ' (probe failed)' : ''}
                       </option>
                     ))
                   )}
@@ -244,6 +261,9 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
                     Retry
                   </button>
                 )}
+                <p className="help-text">
+                  {rfSource === 'remote' ? 'Upstream list' : 'Built-in list'} — probe of {VERIFIED_AT}. A browser cannot re-check these over TCP, so the marker is a point-in-time fact, not a live status.
+                </p>
               </div>
               <div className="form-row">
                 <label>Host</label>
@@ -263,6 +283,10 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
               </div>
               <p className="help-text">
                 Ratflector uses raw TCP — run <code>python3 ratflector-bridge.py</code> locally
+              </p>
+              <p className="help-text">
+                An insecure ws:// bridge is blocked when this page is served over HTTPS; there the bridge must
+                be reachable as wss://. It works as-is from a local http:// page.
               </p>
             </>
           )}

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { PingInfo } from '../types'
+import { DEFAULT_RATFLECTOR_HOST } from './ratflector-list-store'
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
 
@@ -19,7 +20,7 @@ interface RatflectorState {
 export const useRatflectorStore = create<RatflectorState>()((set) => ({
   status: 'disconnected',
   statusMessage: '',
-  host: 'ref.d-rats.com',
+  host: DEFAULT_RATFLECTOR_HOST,
   port: 9000,
   pings: [],
   setStatus: (status, message = '') => set({ status, statusMessage: message }),

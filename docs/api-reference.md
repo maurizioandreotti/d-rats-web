@@ -560,7 +560,11 @@ class RatflectorConnection {
   setOnDecodeError(cb:(rawFrame:Uint8Array)=>void): void
   async connect(host:string, port:number, callsign:string, password:string, bridgeUrl?:string): Promise<void>
   //  bridge default ws://localhost:9001, url `${bridge}/?host=${host}&port=${port}`
-  //  binaryType='arraybuffer', onmessage handles auth codes (100/101/102/200) then parseFrames
+  //  rejects up front when the page is HTTPS and the bridge is ws:// (mixed content)
+  //  binaryType='arraybuffer', onmessage handles auth codes (100/101/102/200) and the
+  //  bridge's `ERROR:` frame (text or binary), then parseFrames
+  //  fail(message) reports the status once and settles connect(); a close before auth
+  //  or a silent-but-closed socket is a failure, never "connected"
   disconnect(): void
   get isConnected(): boolean // ws OPEN && authenticated
   async sendFrame(frame: DDT2Frame): Promise<void> // encodeFrame → ws.send
@@ -694,7 +698,7 @@ const DEFAULT_CONFIG: AppConfig = {
     { enabled:true, type:'serial', settings:'9600', sniff:false, raw:false, name:'Radio',
       serial:{baudRate:9600,dataBits:8,stopBits:1,parity:'none',flowControl:'xon/xoff'} },
     { enabled:true, type:'ratflector', settings:'', sniff:false, raw:false, name:'RAT',
-      ratflector:{host:'ref.d-rats.com',port:9000,callsign:'',password:''} }
+      ratflector:{host:'sewx.ratflector.com',port:9000,callsign:'',password:''} }
   ],
   mapCenter:[41.9,12.5], mapZoom:8, myPosition:undefined, autoConnect:false,
   allowRemoteFileTransfers:true, remoteDeletePassword:''
@@ -842,7 +846,7 @@ const DEFAULT_USERS: AuthUser[] = [
 
 | Store | File | Persist key | Notes |
 |-------|------|-------------|-------|
-| `useRatflectorListStore` | `src/store/ratflector-list-store.ts:1` | — | Ratflector station list (dynamic) |
+| `useRatflectorListStore` | `src/store/ratflector-list-store.ts:1` | — | Ratflector server list: upstream YAML with a built-in offline fallback; `source` says which one is live, `reachable`/`verifiedAt` carry the 2026-11-28 TCP probe |
 | `useConfigStore` version | `src/store/config-store.ts:14` | `drats-config` v3 | `migrate` resets to default |
 
 ---

@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react'
 import { useConfigStore } from '../store/config-store'
 import { useRatflectorStore } from '../store/ratflector-store'
 import { RatflectorConnection } from '../engine/ratflector'
+import { DEFAULT_RATFLECTOR_HOST } from '../store/ratflector-list-store'
 import type { DDT2Frame } from '../types'
 
 interface RatflectorPanelProps {
@@ -14,7 +15,7 @@ export function RatflectorPanel({ connectionRef, onFrame }: RatflectorPanelProps
   const { status, statusMessage } = useRatflectorStore()
   const setStatus = useRatflectorStore((s) => s.setStatus)
   const defaultRatflector = config.ports.find(p => p.type === 'ratflector')?.ratflector
-  const [host, setHost] = useState(defaultRatflector?.host ?? 'ref.d-rats.com')
+  const [host, setHost] = useState(defaultRatflector?.host ?? DEFAULT_RATFLECTOR_HOST)
   const [port, setPort] = useState((defaultRatflector?.port ?? 9000).toString())
   const [callsign, setCallsign] = useState(defaultRatflector?.callsign ?? '')
   const [password, setPassword] = useState(defaultRatflector?.password ?? '')

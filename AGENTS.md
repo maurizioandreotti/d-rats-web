@@ -9,6 +9,12 @@ Port the D-RATS GTK desktop application to a browser-based PWA using React + Typ
 - **No file, no snippet, no comment** from the original codebase is to be committed to this repo
 - All TypeScript implementation is a clean-sheet rewrite based on understanding of the protocol, not translation of the Python source
 
+## Naming Convention
+- **`innwww`** is the agreed short name for the production site `www.innovationengineering.it`. Use `innwww` in docs, notes, commit messages and scripts from now on.
+  - Hosting: Aruba shared hosting; FTPS `ftp.innovationengineering.it:990` (implicit TLS); document root is the folder `/www.innovationengineering.it`
+  - The PWA is deployed on `innwww` as the `d-rats-web` subfolder → `https://www.innovationengineering.it/d-rats-web/`, which is why `vite.config.ts` sets `base: '/d-rats-web/'`
+  - Deploy script (outside the repo): `/Users/maurizio/Documents/lavoro/sito innovation engineering/deploy_d_rat.py` — creates the `d-rats-web/` folder and uploads `dist/` only; never use `deploy_ftp.py`, which wipes the whole remote site
+
 ## Architecture
 
 ### Engine Layer (`src/engine/`)

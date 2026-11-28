@@ -3,11 +3,13 @@ import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
+  base: '/d-rats-web/',
   plugins: [
     react(),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg'],
+      manifestFilename: 'manifest.json',
       manifest: {
         name: 'D-RATS Web',
         short_name: 'D-RATS',
@@ -18,7 +20,7 @@ export default defineConfig({
         orientation: 'any',
         icons: [
           {
-            src: '/favicon.svg',
+            src: '/d-rats-web/favicon.svg',
             sizes: 'any',
             type: 'image/svg+xml',
             purpose: 'any maskable',

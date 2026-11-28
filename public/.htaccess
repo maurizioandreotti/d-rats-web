@@ -1,0 +1,8 @@
+# index.html must always be revalidated. Without this Apache sends no
+# Cache-Control for it, so Chrome serves the previous document from its disk
+# cache and a plain reload keeps running the old bundle even though the deploy
+# is live — observed on both test machines on 2026-11-28 (the served document
+# still pointed to the asset hash of the previous build).
+<Files "index.html">
+  Header set Cache-Control "no-cache, must-revalidate"
+</Files>

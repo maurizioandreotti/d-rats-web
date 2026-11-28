@@ -50,7 +50,10 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
 
   const handleAbort = useCallback(
     (id: string, sessionId: number) => {
-      fileRef.current?.cancelTransfer(sessionId)
+      // A row with sessionId -1 is a download we have only requested: the engine has
+      // no transfer for it yet, so there is nothing to cancel on the wire — Stop just
+      // drops the pending row.
+      if (sessionId !== -1) fileRef.current?.cancelTransfer(sessionId)
       updateTransfer(id, { state: 'error', timestamp: Date.now() })
     },
     [fileRef, updateTransfer],
@@ -145,10 +148,14 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
               {t.state === 'negotiating' && t.sessionId === -1 && (
                 <span className="transfer-hint">session not established yet</span>
               )}
+              {t.state === 'awaiting-offer' && t.sessionId === -1 && (
+                <span className="transfer-hint">our request is out; the peer has not sent the offer yet</span>
+              )}
               {t.state === 'offer-unacked' && t.transferred === 0 && (
                 <span className="transfer-hint">the peer has not received the offer block</span>
               )}
               {(t.state === 'negotiating' ||
+                t.state === 'awaiting-offer' ||
                 t.state === 'transferring' ||
                 t.state === 'offer' ||
                 t.state === 'offer-unacked' ||

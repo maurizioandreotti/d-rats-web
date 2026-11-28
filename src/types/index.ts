@@ -71,6 +71,7 @@ export interface FileTransferItem {
   direction: 'send' | 'receive'
   state:
     | 'negotiating'
+    | 'awaiting-offer'
     | 'offer'
     | 'offer-unacked'
     | 'awaiting-response'

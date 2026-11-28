@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect } from 'react'
 import { useRpcStore } from '../store/rpc-store'
 import { useEventStore } from '../store/event-store'
+import { useFileStore } from '../store/file-store'
 import type { RPCEngine } from '../engine/rpc'
 import type { PortConfig } from '../types'
 
@@ -38,6 +39,8 @@ export function RemoteBrowser({
   const setConnected = useRpcStore((s) => s.setConnected)
   const setError = useRpcStore((s) => s.setError)
   const setDisconnected = useRpcStore((s) => s.setDisconnected)
+  const addTransfer = useFileStore((s) => s.addTransfer)
+  const updateTransfer = useFileStore((s) => s.updateTransfer)
   const listing = station ? listings[station] : undefined
   const isConnected = listing?.status === 'connected'
 
@@ -65,8 +68,28 @@ export function RemoteBrowser({
   const handleDownload = useCallback(async () => {
     if (!station || !selectedFile || !rpcRef.current) return
     setBusy('download')
+
+    // A row is put here at the moment we ask. The Transfers card would otherwise
+    // stay empty during the whole wait, because a receive row is normally created by
+    // the peer's offer — and on a real link that offer is exactly the thing that gets
+    // lost. The same row is filled when the offer arrives: setOnOffer updates the
+    // pending row for the same station + filename instead of adding a second one.
+    const id = crypto.randomUUID()
+    addTransfer({
+      id,
+      sessionId: -1,
+      filename: selectedFile,
+      size: 0,
+      transferred: 0,
+      direction: 'receive',
+      state: 'awaiting-offer',
+      station,
+      timestamp: Date.now(),
+    })
+
     try {
       const result = await rpcRef.current.pullFile(station, selectedFile, port || undefined)
+      if (!result.ok) updateTransfer(id, { state: 'error', timestamp: Date.now() })
       useEventStore.getState().addEvent({
         time: Date.now(),
         text: result.ok
@@ -75,6 +98,7 @@ export function RemoteBrowser({
         type: 'frame',
       })
     } catch (err) {
+      updateTransfer(id, { state: 'error', timestamp: Date.now() })
       useEventStore.getState().addEvent({
         time: Date.now(),
         text: `[RPC] Download "${selectedFile}" from ${station} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -83,7 +107,7 @@ export function RemoteBrowser({
     } finally {
       setBusy(null)
     }
-  }, [station, selectedFile, port, rpcRef])
+  }, [station, selectedFile, port, rpcRef, addTransfer, updateTransfer])
 
   const handleDelete = useCallback(async () => {
     if (!station || !selectedFile || !rpcRef.current) return

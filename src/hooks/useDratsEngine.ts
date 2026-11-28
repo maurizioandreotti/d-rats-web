@@ -169,8 +169,19 @@ export function useDratsEngine() {
 
     const fileTransfer = new FileTransferEngine(sessionMgr)
     fileTransfer.setOnOffer((filename, size, sessionId, fromStation) => {
-      const id = crypto.randomUUID()
-      addTransfer({ id, sessionId, filename, size, transferred: 0, direction: 'receive', state: 'offer', station: fromStation, timestamp: Date.now() })
+      // If we asked for this file from the Remote pane, a pending row already exists
+      // for it (created when the request was sent, sessionId -1): fill that row
+      // instead of showing the same transfer twice.
+      const store = useFileStore.getState()
+      const pending = store.transfers.find(
+        (t) => t.sessionId === -1 && t.direction === 'receive' && t.station === fromStation && t.filename === filename,
+      )
+      if (pending) {
+        store.updateTransfer(pending.id, { sessionId, size, state: 'offer', timestamp: Date.now() })
+      } else {
+        const id = crypto.randomUUID()
+        addTransfer({ id, sessionId, filename, size, transferred: 0, direction: 'receive', state: 'offer', station: fromStation, timestamp: Date.now() })
+      }
       useEventStore.getState().addEvent({
         time: Date.now(),
         text: `[File] Offer from ${fromStation}: ${filename} (${size} bytes)`,

@@ -28,8 +28,24 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,json}'],
+        // index.html is deliberately not in the precache: a cached copy of the
+        // document is what makes a plain reload run a different build than the
+        // one deployed, which is what the two test machines were doing. Assets
+        // are content-hashed, so caching them is safe; the document must come
+        // from the network when reachable and only fall back to the cache
+        // offline, which is what NetworkFirst does.
+        globPatterns: ['**/*.{js,css,svg,png,ico,json}'],
         runtimeCaching: [
+          {
+            urlPattern: ({ url }) => url.pathname === '/d-rats-web/' || url.pathname === '/d-rats-web/index.html',
+            handler: 'NetworkFirst',
+            method: 'GET',
+            options: {
+              cacheName: 'document',
+              networkTimeoutSeconds: 5,
+              expiration: { maxEntries: 5, maxAgeSeconds: 7 * 24 * 60 * 60 },
+            },
+          },
           {
             urlPattern: /^https:\/\/tile\.openstreetmap\.org\/.*/i,
             handler: 'CacheFirst',

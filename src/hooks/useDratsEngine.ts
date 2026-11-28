@@ -193,6 +193,15 @@ export function useDratsEngine() {
         type: 'frame',
       })
     })
+    fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs) => {
+      useEventStore.getState().addEvent({
+        time: Date.now(),
+        text:
+          `[File] No ACK for session ${sessionId} block(s) [${pendingSeqs.join(', ')}] — ${peerStation} did not answer the first request. ` +
+          'A transfer stuck at 0% from here on is the peer not receiving us, not the progress bar.',
+        type: 'frame',
+      })
+    })
     fileRef.current = fileTransfer
 
     const rpc = new RPCEngine(sessionMgr)

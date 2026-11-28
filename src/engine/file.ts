@@ -26,6 +26,11 @@ export type FileTransferProgressCallback = (
 ) => void
 export type FileOfferCallback = (filename: string, size: number, sessionId: number, fromStation: string) => void
 export type FileTransferDropCallback = (sessionId: number, fromStation: string, frameType: number) => void
+export type FileTransferNoAckCallback = (
+  sessionId: number,
+  peerStation: string,
+  pendingSeqs: number[],
+) => void
 
 type TransferPhase = 'awaiting-offer' | 'awaiting-accept' | 'awaiting-response' | 'transferring' | 'complete' | 'failed'
 
@@ -57,6 +62,7 @@ export class FileTransferEngine {
   private onProgress: FileTransferProgressCallback | null = null
   private onOffer: FileOfferCallback | null = null
   private onDrop: FileTransferDropCallback | null = null
+  private onNoAck: FileTransferNoAckCallback | null = null
   // Acks/replies can arrive before the code that's about to wait for them
   // gets a chance to register a waiter (the peer may process and respond to
   // a request within the same synchronous callback chain that sent it). Both
@@ -107,6 +113,16 @@ export class FileTransferEngine {
   // arrived at all" from the UI.
   setOnDrop(cb: FileTransferDropCallback): void {
     this.onDrop = cb
+  }
+
+  // Fires when the first REQACK for a window goes unanswered — the earliest
+  // observable sign on a real half-duplex link that the peer is not receiving
+  // us at all. Without this a stuck transfer is only a progress bar that never
+  // moves, and nothing distinguishes "the peer is not answering" from "the UI
+  // is not updating". Only the first attempt of a window reports: the later
+  // retries are the same fact, repeated.
+  setOnNoAck(cb: FileTransferNoAckCallback): void {
+    this.onNoAck = cb
   }
 
   async handleIncoming(frame: DDT2Frame): Promise<void> {
@@ -378,6 +394,9 @@ export class FileTransferEngine {
 
         await this.sendReqAck(state, pending.map((b) => b.seq))
         const ackedNow = await this.waitForAckSeqs(state.sessionId, FILE_MIN_TIMEOUT_MS * (attempt + 1))
+        if (ackedNow.size === 0 && attempt === 0) {
+          this.onNoAck?.(state.sessionId, state.destStation, pending.map((b) => b.seq))
+        }
         for (const s of ackedNow) acked.add(s)
         attempt++
       }

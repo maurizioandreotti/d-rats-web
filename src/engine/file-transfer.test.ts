@@ -126,4 +126,33 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     expect(offeredSessionId).not.toBeNull()
     expect(stationB.fileTransfer.getCompletedData(offeredSessionId!)).toBeNull()
   }, 40000)
+
+  it('reports the first unanswered request, not only a progress bar that never moves', async () => {
+    const stationA = makeLinkedStation('W1GGG')
+    const stationB = makeLinkedStation('W1HHH')
+
+    // The half of the link a stuck transfer usually shows: the control channel
+    // works (so the session is negotiated), but nothing the peer sends on the
+    // data channel comes back — no ACK, no "OK". A is not told anything until
+    // this reports, so the UI would just sit at 0%.
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) void stationB.fileTransfer.handleIncoming(frame)
+    })
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.sessionId === SESSION_CONTROL) await stationA.sessionMgr.incoming(frame)
+    })
+
+    const stalled: number[][] = []
+    stationA.fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs) => {
+      stalled.push(pendingSeqs)
+      expect(peerStation).toBe('W1HHH')
+      // Cancel here instead of sitting through all 10 retries (about 4 minutes).
+      stationA.fileTransfer.cancelTransfer(sessionId)
+    })
+
+    await expect(stationA.fileTransfer.sendFile('stuck.bin', new Uint8Array([1, 2, 3]), 'W1HHH')).rejects.toThrow(/cancelled/)
+    expect(stalled).toEqual([[0]])
+  }, 20000)
 })

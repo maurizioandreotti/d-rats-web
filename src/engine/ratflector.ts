@@ -121,8 +121,10 @@ export class RatflectorConnection {
           this.connectReject = null
           resolve()
         } catch (err) {
-          this.ws?.close()
+          // Report before closing: closing fires onclose, and if that were first the
+          // user would see "bridge closed" instead of the reason that actually failed.
           this.fail(err instanceof Error ? err.message : String(err))
+          this.ws?.close()
         }
       }
 

@@ -167,8 +167,8 @@ export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | nul
     data = new Uint8Array(payload) as Uint8Array<ArrayBuffer>
   }
 
-    return {
-      header: {
+  return {
+    header: {
       magic,
       seq,
       sessionId,

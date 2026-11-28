@@ -231,4 +231,38 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     expect(state.outOfOrder.size).toBe(0)
     expect(stationB.fileTransfer.getCompletedData(offeredSessionId!)).toEqual(original)
   }, 20000)
+
+  it('does not report "awaiting response" while the offer block itself is unacked', async () => {
+    const stationA = makeLinkedStation('W1NNN')
+    const stationB = makeLinkedStation('W1OOO')
+
+    const phases: string[] = []
+    stationA.fileTransfer.setOnPhase((_sessionId, phase) => phases.push(phase))
+
+    // The control channel works, so the session is negotiated, but nothing comes
+    // back on the data channel: the offer block never reaches B. A cannot be
+    // waiting for an answer from a peer that never received the offer, so the two
+    // states must not be reported as one — that is exactly what a 0% transfer
+    // looks like from the outside, and the field test needs to tell them apart.
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) void stationB.fileTransfer.handleIncoming(frame)
+    })
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.sessionId === SESSION_CONTROL) await stationA.sessionMgr.incoming(frame)
+    })
+
+    stationA.fileTransfer.setOnNoAck((sessionId) => stationA.fileTransfer.cancelTransfer(sessionId))
+    await expect(stationA.fileTransfer.sendFile('stuck.bin', new Uint8Array([1, 2, 3]), 'W1OOO')).rejects.toThrow(/cancelled/)
+    expect(phases).toEqual(['offer-unacked'])
+
+    // On a link where the offer does arrive, the states appear in order: the block
+    // is acknowledged first, and only then is the peer's answer awaited.
+    link(stationA, stationB)
+    const acknowledged: string[] = []
+    stationA.fileTransfer.setOnPhase((_sessionId, phase) => acknowledged.push(phase))
+    await stationA.fileTransfer.sendFile('ok.bin', new Uint8Array([1, 2, 3]), 'W1OOO')
+    expect(acknowledged).toEqual(['offer-unacked', 'awaiting-response'])
+  }, 20000)
 })

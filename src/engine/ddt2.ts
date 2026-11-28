@@ -125,7 +125,7 @@ export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | nul
   const dv = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength)
   const magic = dv.getUint8(0)
 
-  let compressed = true
+  let compressed: boolean
   if (magic === MAGIC_COMPRESSED) {
     compressed = true
   } else if (magic === MAGIC_UNCOMPRESSED) {

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, useEffect } from 'react'
+import { useCallback, useState, useEffect } from 'react'
 import { useStationStore } from '../store/station-store'
 import { usePingStore } from '../store/ping-store'
 import { usePortStore } from '../store/port-store'
@@ -28,8 +28,8 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   const ports = useConfigStore((s) => s.config.ports)
   const removeStation = useStationStore((s) => s.removeStation)
   const stationList = Object.values(stations).sort((a, b) => b.lastHeard - a.lastHeard)
-  const pingingAllRef = useRef(false)
-  const requestingPosRef = useRef(false)
+  const [pingingAll, setPingingAll] = useState(false)
+  const [requestingPos, setRequestingPos] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<ContextMenu | null>(null)
 
   useEffect(() => {
@@ -47,7 +47,7 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
     e.preventDefault()
     e.stopPropagation()
     setCtxMenu({ x: e.clientX, y: e.clientY, callsign })
-  }, [])
+  }, [setCtxMenu])
 
   const handlePing = useCallback(
     async (callsign: string) => {
@@ -62,13 +62,13 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   )
 
   const handlePingAll = useCallback(async () => {
-    if (pingingAllRef.current) return
-    pingingAllRef.current = true
+    if (pingingAll) return
+    setPingingAll(true)
 
     const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
 
     for (const port of connectedPorts) {
-      if (!pingingAllRef.current) break
+      if (!pingingAll) break
       addPing({ from: 'me', to: 'CQCQCQ', type: 'request', data: 'Ping Request', timestamp: Date.now() })
       try {
         await chatRef.current?.sendPing('CQCQCQ', undefined, port.name)
@@ -78,8 +78,8 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
       await new Promise(r => setTimeout(r, 500))
     }
 
-    pingingAllRef.current = false
-  }, [ports, portStatuses, chatRef, addPing])
+    setPingingAll(false)
+  }, [ports, portStatuses, chatRef, addPing, pingingAll])
 
   const handleRequestPos = useCallback(async (callsign: string) => {
     const sessionMgr = sessionMgrRef.current
@@ -113,14 +113,14 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
 
   const handleRequestAllPositions = useCallback(async () => {
     const sessionMgr = sessionMgrRef.current
-    if (!sessionMgr || requestingPosRef.current) return
-    requestingPosRef.current = true
+    if (!sessionMgr || requestingPos) return
+    setRequestingPos(true)
 
     const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
     const data = new TextEncoder().encode('position?')
 
     for (const port of connectedPorts) {
-      if (!requestingPosRef.current) break
+      if (!requestingPos) break
       addPing({ from: 'me', to: 'CQCQCQ', type: 'position_request', data: 'Position Request', timestamp: Date.now() })
       const frame: DDT2Frame = {
         header: {
@@ -143,8 +143,8 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
       await new Promise(r => setTimeout(r, 500))
     }
 
-    requestingPosRef.current = false
-  }, [ports, portStatuses, sessionMgrRef, addPing])
+    setRequestingPos(false)
+  }, [ports, portStatuses, sessionMgrRef, addPing, requestingPos])
 
   const handleQrzLookup = useCallback((callsign: string) => {
     window.open(`https://www.qrz.com/db/${callsign}`, '_blank', 'noopener')
@@ -153,7 +153,7 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   const handleRemove = useCallback((callsign: string) => {
     removeStation(callsign)
     setCtxMenu(null)
-  }, [removeStation])
+  }, [removeStation, setCtxMenu])
 
   const handleClearAll = useCallback(() => {
     if (window.confirm('Remove all stations from the heard list?')) {
@@ -168,16 +168,16 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
         <button
           className="btn-ping-all"
           onClick={handlePingAll}
-          disabled={pingingAllRef.current}
+          disabled={pingingAll}
         >
-          {pingingAllRef.current ? 'Pinging...' : 'Ping All'}
+          {pingingAll ? 'Pinging...' : 'Ping All'}
         </button>
         <button
           className="btn-reqpos-all"
           onClick={handleRequestAllPositions}
-          disabled={requestingPosRef.current}
+          disabled={requestingPos}
         >
-          {requestingPosRef.current ? 'Requesting...' : 'Request All Pos'}
+          {requestingPos ? 'Requesting...' : 'Request All Pos'}
         </button>
         <button className="btn-clear-all" onClick={handleClearAll} title="Clear all stations">
           Clear All

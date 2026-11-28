@@ -92,6 +92,13 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
     setShowAdd(true)
   }, [config.ports])
 
+  const cancelForm = useCallback(() => {
+    setShowAdd(false)
+    setEditingIndex(null)
+    setNewName('')
+    setNewPass('')
+  }, [])
+
   const handleAddPort = useCallback(() => {
     if (!newName) return
 
@@ -128,14 +135,7 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
       addPort(port)
     }
     cancelForm()
-  }, [newType, newName, newBaud, newHost, newPort, newPass, newBridgeUrl, config.myCallsign, config.ports, editingIndex, addPort, updatePort])
-
-  const cancelForm = useCallback(() => {
-    setShowAdd(false)
-    setEditingIndex(null)
-    setNewName('')
-    setNewPass('')
-  }, [])
+  }, [newType, newName, newBaud, newHost, newPort, newPass, newBridgeUrl, config.myCallsign, config.ports, editingIndex, addPort, updatePort, cancelForm])
 
   return (
     <div>

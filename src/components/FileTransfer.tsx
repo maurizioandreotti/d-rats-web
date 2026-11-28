@@ -76,9 +76,10 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
         // Save alongside the shared files, same as D-RATS's download_dir —
         // not the browser's generic Downloads folder.
         await addFile(filename, data)
+        const path = useConfigStore.getState().config.fileTransferPath
         useEventStore.getState().addEvent({
           time: Date.now(),
-          text: `[File] Saved "${filename}" to the shared folder${exists ? ' (overwritten)' : ''}`,
+          text: `[File] Saved "${filename}" to ${path || 'the shared folder'}${exists ? ' (overwritten)' : ''}`,
           type: 'frame',
         })
         return

@@ -59,6 +59,7 @@ const DEFAULT_CONFIG: AppConfig = {
   autoConnect: false,
   allowRemoteFileTransfers: true,
   remoteDeletePassword: '',
+  fileTransferPath: '',
 }
 
 export const useConfigStore = create<ConfigState>()(

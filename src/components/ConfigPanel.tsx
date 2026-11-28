@@ -264,6 +264,21 @@ export function ConfigPanel() {
         </div>
         <p className="help-text">The folder listed in the Files tab's Local pane and served to other stations.</p>
         <div className="form-row">
+          <label htmlFor="file-transfer-path">File Transfer Path</label>
+          <input
+            id="file-transfer-path"
+            type="text"
+            value={config.fileTransferPath}
+            onChange={(e) => updateConfig({ fileTransferPath: e.target.value })}
+            placeholder="absolute path of the shared folder"
+          />
+        </div>
+        <p className="help-text">
+          A picked folder does not expose its absolute path to the page, so this is the path you
+          record for it — the Files tab and the event log show it, and it travels with
+          Export/Load Config.
+        </p>
+        <div className="form-row">
           <label htmlFor="allow-remote-files">Remote file transfers</label>
           <input
             id="allow-remote-files"

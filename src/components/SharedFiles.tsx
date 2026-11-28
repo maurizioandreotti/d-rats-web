@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react'
 import { useLocalFilesStore } from '../store/local-files-store'
 import { useFileStore } from '../store/file-store'
+import { useConfigStore } from '../store/config-store'
 import { useEventStore } from '../store/event-store'
 import { isSupported, readFolderFile } from '../engine/local-files'
 import { formatFileSize } from '../utils/format'
@@ -23,6 +24,9 @@ export function SharedFiles({ fileRef, station }: SharedFilesProps) {
   const refresh = useLocalFilesStore((s) => s.refresh)
   const addFile = useLocalFilesStore((s) => s.addFile)
   const removeFile = useLocalFilesStore((s) => s.removeFile)
+  // The path recorded in Config → File Transfer. The handle itself never exposes
+  // an absolute path, so this is the only path the page can show.
+  const fileTransferPath = useConfigStore((s) => s.config.fileTransferPath)
 
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [uploading, setUploading] = useState(false)
@@ -153,11 +157,17 @@ export function SharedFiles({ fileRef, station }: SharedFilesProps) {
       {folderName && (
         <div className="folder-path-row">
           <span className="folder-path-label">Shared folder:</span>
-          <span className="folder-path" title="Browser security prevents access to the full absolute path">
-            {folderName}
-            <span className="path-note"> (full path hidden by browser)</span>
+          <span className="folder-path" title={fileTransferPath || 'Browser security prevents access to the full absolute path'}>
+            {fileTransferPath || folderName}
+            {!fileTransferPath && (
+              <span className="path-note"> (full path hidden by browser — record it in Config)</span>
+            )}
           </span>
-          <button className="btn btn-xs btn-secondary" onClick={() => navigator.clipboard.writeText(folderName)} title="Copy folder name">
+          <button
+            className="btn btn-xs btn-secondary"
+            onClick={() => navigator.clipboard.writeText(fileTransferPath || folderName)}
+            title="Copy path"
+          >
             Copy
           </button>
         </div>

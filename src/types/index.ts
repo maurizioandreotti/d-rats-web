@@ -143,4 +143,8 @@ export interface AppConfig {
   // Matches D-RATS's remote_admin_passwd — empty means remote delete is
   // always rejected regardless of what a request sends.
   remoteDeletePassword: string
+  // D-RATS's download_dir equivalent. A picked folder handle does not expose
+  // its absolute path to the page, so this is the path the operator records for
+  // the shared folder: it is what the Files tab and the event log display.
+  fileTransferPath: string
 }

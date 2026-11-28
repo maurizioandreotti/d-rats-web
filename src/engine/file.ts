@@ -30,7 +30,22 @@ export type FileTransferNoAckCallback = (
   sessionId: number,
   peerStation: string,
   pendingSeqs: number[],
+  // 'empty_ack' means the peer answered with an ACK that acks none of the
+  // blocks we sent: it saw the request but never received the block. 'silent'
+  // means nothing answered at all. On a half-duplex link these are different
+  // facts — only 'silent' means the peer is not receiving us, and an
+  // 'empty_ack' is recoverable by sending the block again.
+  reason: 'empty_ack' | 'silent',
 ) => void
+
+// An ACK is a real answer even when it acks nothing (the reference logs
+// "Sending NAK for block %i" but never puts a NAK on the wire — the payload is
+// simply the subset of blocks the receiver has). So a wait has to know whether
+// a frame arrived, not only which blocks it acknowledged.
+interface AckInbox {
+  seqs: Set<number>
+  frameSeen: boolean
+}
 
 type TransferPhase = 'awaiting-offer' | 'awaiting-accept' | 'awaiting-response' | 'transferring' | 'complete' | 'failed'
 
@@ -53,6 +68,10 @@ interface TransferState {
   recvList: Set<number>
   outOfOrder: Map<number, Uint8Array>
   expectedSeq: number
+  // Last block actually processed, for the mod-256 wrap reset of recvList
+  // (stateful.py: a block 0 following a block 255 means a new window). -1 until
+  // the first block arrives, so the offer block itself never triggers a reset.
+  lastSeq: number
   receivedBytes: number
 }
 
@@ -69,8 +88,8 @@ export class FileTransferEngine {
   // pairs below use an inbox pattern so nothing is lost to that race: an
   // arriving ack/reply is recorded immediately, and waitFor*() drains
   // whatever's already there before falling back to actually waiting.
-  private pendingAcked = new Map<number, Set<number>>()
-  private ackWaiters = new Map<number, () => void>()
+  private pendingAcked = new Map<number, AckInbox>()
+  private ackWaiters = new Map<number, (result: AckInbox) => void>()
   private pendingReplies = new Map<number, Uint8Array>()
   private dataWaiters = new Map<number, () => void>()
 
@@ -93,6 +112,7 @@ export class FileTransferEngine {
         recvList: new Set(),
         outOfOrder: new Map(),
         expectedSeq: 0,
+        lastSeq: -1,
         receivedBytes: 0,
       })
     })
@@ -115,12 +135,11 @@ export class FileTransferEngine {
     this.onDrop = cb
   }
 
-  // Fires when the first REQACK for a window goes unanswered — the earliest
-  // observable sign on a real half-duplex link that the peer is not receiving
-  // us at all. Without this a stuck transfer is only a progress bar that never
-  // moves, and nothing distinguishes "the peer is not answering" from "the UI
-  // is not updating". Only the first attempt of a window reports: the later
-  // retries are the same fact, repeated.
+  // Fires when a window's first request goes unanswered, once per window. This is
+  // the earliest observable sign that a transfer will not move: a block lost on
+  // the air is now recovered by retransmission, so without this the only visible
+  // symptom is a progress bar that never moves, and nothing distinguishes "the
+  // peer is not answering" from "the UI is not updating".
   setOnNoAck(cb: FileTransferNoAckCallback): void {
     this.onNoAck = cb
   }
@@ -134,7 +153,19 @@ export class FileTransferEngine {
     }
 
     if (type === STATEFUL_TYPE_DAT) {
+      // stateful.py resets the received list when a block 0 arrives after a
+      // block 255: the sender only does that once it has been acked through the
+      // whole 0-255 range, so a new window starts here. Without this the wrap
+      // would make a retransmitted block look like a duplicate we already have.
+      if (seq === 0 && state.lastSeq === 255) state.recvList.clear()
+
+      // A block already in the received list is a retransmission of something we
+      // have — the reference ignores it (`if b_block.seq not in self.recv_list`).
+      // Processing it again would append the same bytes twice, so the inflate
+      // result would be garbage and the byte count would be wrong.
+      if (state.recvList.has(seq)) return
       state.recvList.add(seq)
+      state.lastSeq = seq
 
       if (state.phase === 'awaiting-offer') {
         if (frame.data.byteLength < 4) return
@@ -170,17 +201,18 @@ export class FileTransferEngine {
     }
 
     if (type === STATEFUL_TYPE_ACK) {
-      let acked = this.pendingAcked.get(sessionId)
-      if (!acked) {
-        acked = new Set()
-        this.pendingAcked.set(sessionId, acked)
+      let inbox = this.pendingAcked.get(sessionId)
+      if (!inbox) {
+        inbox = { seqs: new Set(), frameSeen: false }
+        this.pendingAcked.set(sessionId, inbox)
       }
-      for (const s of frame.data) acked.add(s)
+      inbox.frameSeen = true
+      for (const s of frame.data) inbox.seqs.add(s)
 
       const ackWaiter = this.ackWaiters.get(sessionId)
       if (ackWaiter) {
         this.ackWaiters.delete(sessionId)
-        ackWaiter()
+        ackWaiter(inbox)
       }
       return
     }
@@ -302,23 +334,27 @@ export class FileTransferEngine {
     await this.sessionManager.outgoing(frame)
   }
 
-  private waitForAckSeqs(sessionId: number, timeoutMs: number): Promise<Set<number>> {
+  // Resolves as soon as an ACK arrives, not at the end of the timeout: the
+  // reference waits on `block.ackd_event.wait(timeout)`, so a window moves on the
+  // moment the peer answers. Waiting the full timeout made a healthy link look
+  // stalled — an answer that arrived in one second still caused a REQACK retry
+  // four seconds later, and the two look the same in a log.
+  private waitForAck(sessionId: number, timeoutMs: number): Promise<AckInbox> {
     const already = this.pendingAcked.get(sessionId)
-    if (already && already.size > 0) {
+    if (already) {
       this.pendingAcked.delete(sessionId)
       return Promise.resolve(already)
     }
 
     return new Promise((resolve) => {
-      this.ackWaiters.set(sessionId, () => {
-        const acked = this.pendingAcked.get(sessionId) ?? new Set<number>()
+      this.ackWaiters.set(sessionId, (result) => {
         this.pendingAcked.delete(sessionId)
-        resolve(acked)
+        resolve(result)
       })
       setTimeout(() => {
         if (this.ackWaiters.has(sessionId)) {
           this.ackWaiters.delete(sessionId)
-          resolve(new Set())
+          resolve({ seqs: new Set(), frameSeen: false })
         }
       }, timeoutMs)
     })
@@ -346,11 +382,18 @@ export class FileTransferEngine {
     })
   }
 
-  // Sends `chunks` as sequence-numbered data blocks in windows, requesting
-  // and waiting for an ACK per window before advancing, retrying up to
-  // FILE_MAX_RETRIES times. Mirrors the wire behavior of D-RATS's stateful
-  // session (mod-256 block numbers, REQACK-driven ack, 4KB hard window cap)
-  // without reproducing its adaptive-rate timeout heuristics exactly.
+  // Sends `chunks` as sequence-numbered data blocks in windows, acknowledging a
+  // window before advancing (mod-256 block numbers, REQACK-driven ack, 4KB hard
+  // window cap). Two failures look identical in a progress bar and need
+  // different handling — this is the difference a real RF link exposes:
+  //   - nothing answers at all -> ask again with the growing backoff, which is
+  //     stateful.py's `waiting_for_ack` short-circuit;
+  //   - the peer answers with an ACK that acks none of our blocks -> it received
+  //     the request but not the block, so the block itself must be sent again.
+  // Only re-asking, as this function used to, can never recover a block lost on
+  // the air: a peer cannot ack what it never received, so a transfer would sit
+  // at 0% until the retry cap. The reference re-sends its `outstanding` blocks
+  // on each pass, which is what makes a lossy link recover.
   // `onWindowSent`, if given, fires once a window is fully acked with the
   // cumulative bytes sent so far in *this* call — used to report real
   // incremental progress while sending, instead of a single jump to 100%
@@ -375,11 +418,15 @@ export class FileTransferEngine {
       const window = blocks.slice(base, windowEnd)
       this.pendingAcked.delete(state.sessionId)
 
-      for (const block of window) {
-        await this.sendDataBlock(state, block.seq, block.data)
-      }
-
+      // `attempt` counts consecutive unanswered requests and drives the backoff;
+      // a reply — even one that acks nothing — resets it, as the reference does.
+      // `resends` bounds the loop so a link that answers but never receives a
+      // block ends with an error instead of retransmitting the same block forever.
       let attempt = 0
+      let resends = 0
+      let reported = false
+      let waitingForAck = false
+
       for (;;) {
         if (this.isCancelled(state)) {
           throw new Error(`File transfer to ${state.destStation} was cancelled`)
@@ -388,17 +435,42 @@ export class FileTransferEngine {
         const pending = window.filter((b) => !acked.has(b.seq))
         if (pending.length === 0) break
 
-        if (attempt >= FILE_MAX_RETRIES) {
-          throw new Error(`File transfer to ${state.destStation} failed: no ACK after ${FILE_MAX_RETRIES} retries`)
+        if (attempt >= FILE_MAX_RETRIES || resends > FILE_MAX_RETRIES) {
+          throw new Error(
+            `File transfer to ${state.destStation} failed: no ACK for block(s) ` +
+              `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts`,
+          )
         }
 
-        await this.sendReqAck(state, pending.map((b) => b.seq))
-        const ackedNow = await this.waitForAckSeqs(state.sessionId, FILE_MIN_TIMEOUT_MS * (attempt + 1))
-        if (ackedNow.size === 0 && attempt === 0) {
-          this.onNoAck?.(state.sessionId, state.destStation, pending.map((b) => b.seq))
+        if (waitingForAck) {
+          await this.sendReqAck(state, pending.map((b) => b.seq))
+        } else {
+          for (const block of pending) {
+            await this.sendDataBlock(state, block.seq, block.data)
+          }
+          if (attempt > 0) resends++
+          await this.sendReqAck(state, pending.map((b) => b.seq))
         }
-        for (const s of ackedNow) acked.add(s)
-        attempt++
+
+        const result = await this.waitForAck(state.sessionId, FILE_MIN_TIMEOUT_MS * (attempt + 1))
+        if (result.seqs.size === 0 && !reported) {
+          reported = true
+          this.onNoAck?.(
+            state.sessionId,
+            state.destStation,
+            pending.map((b) => b.seq),
+            result.frameSeen ? 'empty_ack' : 'silent',
+          )
+        }
+        for (const s of result.seqs) acked.add(s)
+
+        if (result.frameSeen) {
+          waitingForAck = false
+          attempt = 0
+        } else {
+          waitingForAck = true
+          attempt++
+        }
       }
 
       base = windowEnd
@@ -435,6 +507,7 @@ export class FileTransferEngine {
       recvList: new Set(),
       outOfOrder: new Map(),
       expectedSeq: 0,
+      lastSeq: -1,
       receivedBytes: 0,
     }
     this.activeTransfers.set(sessionId, state)
@@ -510,7 +583,7 @@ export class FileTransferEngine {
   // Abort. sendReliable's retry loop checks for this phase so an outgoing
   // transfer actually stops instead of continuing to retry against a
   // session that's being torn down. Also wakes up anything blocked in
-  // waitForAckSeqs/waitForData right now, so cancelling takes effect
+  // waitForAck/waitForData right now, so cancelling takes effect
   // immediately instead of waiting out whichever timeout happens to be in
   // flight (up to FILE_OFFER_RESPONSE_TIMEOUT_MS = 20s otherwise).
   cancelTransfer(sessionId: number): void {
@@ -522,7 +595,7 @@ export class FileTransferEngine {
     const ackWaiter = this.ackWaiters.get(sessionId)
     if (ackWaiter) {
       this.ackWaiters.delete(sessionId)
-      ackWaiter()
+      ackWaiter({ seqs: new Set(), frameSeen: false })
     }
     const dataWaiter = this.dataWaiters.get(sessionId)
     if (dataWaiter) {

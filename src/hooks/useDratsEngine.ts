@@ -193,12 +193,15 @@ export function useDratsEngine() {
         type: 'frame',
       })
     })
-    fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs) => {
+    fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs, reason) => {
       useEventStore.getState().addEvent({
         time: Date.now(),
         text:
-          `[File] No ACK for session ${sessionId} block(s) [${pendingSeqs.join(', ')}] — ${peerStation} did not answer the first request. ` +
-          'A transfer stuck at 0% from here on is the peer not receiving us, not the progress bar.',
+          `[File] Block(s) [${pendingSeqs.join(', ')}] not acked for session ${sessionId} — ` +
+          (reason === 'empty_ack'
+            ? `${peerStation} answered with an empty ACK, so it saw the request but never received the block. `
+            : `${peerStation} did not answer at all. `) +
+          'Retransmitting the block; a transfer that stays at 0% from here is the link losing it, not the progress bar.',
         type: 'frame',
       })
     })

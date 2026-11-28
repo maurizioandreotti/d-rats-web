@@ -68,7 +68,6 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
     const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
 
     for (const port of connectedPorts) {
-      if (!pingingAll) break
       addPing({ from: 'me', to: 'CQCQCQ', type: 'request', data: 'Ping Request', timestamp: Date.now() })
       try {
         await chatRef.current?.sendPing('CQCQCQ', undefined, port.name)
@@ -120,7 +119,6 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
     const data = new TextEncoder().encode('position?')
 
     for (const port of connectedPorts) {
-      if (!requestingPos) break
       addPing({ from: 'me', to: 'CQCQCQ', type: 'position_request', data: 'Position Request', timestamp: Date.now() })
       const frame: DDT2Frame = {
         header: {

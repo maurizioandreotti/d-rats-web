@@ -144,15 +144,91 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
       if (frame.header.sessionId === SESSION_CONTROL) await stationA.sessionMgr.incoming(frame)
     })
 
-    const stalled: number[][] = []
-    stationA.fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs) => {
-      stalled.push(pendingSeqs)
+    const stalled: Array<{ seqs: number[]; reason: string }> = []
+    stationA.fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs, reason) => {
+      stalled.push({ seqs: pendingSeqs, reason })
       expect(peerStation).toBe('W1HHH')
       // Cancel here instead of sitting through all 10 retries (about 4 minutes).
       stationA.fileTransfer.cancelTransfer(sessionId)
     })
 
     await expect(stationA.fileTransfer.sendFile('stuck.bin', new Uint8Array([1, 2, 3]), 'W1HHH')).rejects.toThrow(/cancelled/)
-    expect(stalled).toEqual([[0]])
+    expect(stalled).toEqual([{ seqs: [0], reason: 'silent' }])
+  }, 20000)
+
+  it('retransmits a block the peer never received, which is the 0% stall on a real link', async () => {
+    const stationA = makeLinkedStation('W1JJJ')
+    const stationB = makeLinkedStation('W1KKK')
+    link(stationA, stationB)
+
+    // One data frame is lost on the way, exactly like the CRC-corrupt frame the
+    // receiver reported in the field log: B never has that block, so the only
+    // thing it can ack is nothing. Re-asking for an ack of a block the peer does
+    // not have can never resolve; the block itself has to be sent again.
+    let lostDataFrames = 0
+    const datFramesSentByA: number[] = []
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      if (frame.header.type === 4) {
+        datFramesSentByA.push(frame.header.seq)
+        if (lostDataFrames === 0) {
+          lostDataFrames++
+          return
+        }
+      }
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    })
+
+    let offeredSessionId: number | null = null
+    stationB.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      offeredSessionId = sessionId
+    })
+
+    const original = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
+    await stationA.fileTransfer.sendFile('retransmit.bin', original, 'W1KKK')
+
+    // Block 0 went out twice: once lost, once delivered.
+    expect(datFramesSentByA[0]).toBe(0)
+    expect(datFramesSentByA.filter((s) => s === 0).length).toBe(2)
+    expect(offeredSessionId).not.toBeNull()
+    expect(stationB.fileTransfer.getCompletedData(offeredSessionId!)).toEqual(original)
+  }, 20000)
+
+  it('ignores a retransmitted block instead of counting the same bytes twice', async () => {
+    const stationA = makeLinkedStation('W1LLL')
+    const stationB = makeLinkedStation('W1MMM')
+    link(stationA, stationB)
+
+    let offeredSessionId: number | null = null
+    stationB.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      offeredSessionId = sessionId
+    })
+
+    // Every data frame is delivered twice, which is what a retransmission looks
+    // on the wire: the peer never got our ack, so it sends the same block again.
+    // The reference skips a block already in its received list
+    // (`if b_block.seq not in self.recv_list`) rather than counting it as new
+    // data, so the receiver must not take the same bytes twice.
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId === SESSION_CONTROL) return
+      await stationB.fileTransfer.handleIncoming(frame)
+      if (frame.header.type === 4) {
+        await stationB.fileTransfer.handleIncoming(frame)
+      }
+    })
+
+    const original = new Uint8Array(1200)
+    for (let i = 0; i < original.length; i++) original[i] = i % 251
+    await stationA.fileTransfer.sendFile('duplicate.bin', original, 'W1MMM')
+
+    const state = stationB.fileTransfer.getTransfer(offeredSessionId!)!
+    expect(state.phase).toBe('complete')
+    // No duplicate bytes: the file inflates to exactly the original, and the
+    // out-of-order map is empty because the second copy was skipped, not stored.
+    expect(state.outOfOrder.size).toBe(0)
+    expect(stationB.fileTransfer.getCompletedData(offeredSessionId!)).toEqual(original)
   }, 20000)
 })

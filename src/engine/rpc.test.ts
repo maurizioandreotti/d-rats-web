@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
 import { FileTransferEngine } from './file'
 import { RPCEngine, encodeDict, decodeDict, formatFileListInfo } from './rpc'
@@ -144,6 +144,38 @@ describe('RPC file list + pull end-to-end', () => {
     await done
 
     expect(offeredSessionId).not.toBeNull()
+    expect(stationA.fileTransfer.getCompletedData(offeredSessionId!)).toEqual(original)
+  }, 15000)
+
+  it('completes a download with no manual accept, which is how the Files tab actually runs it', async () => {
+    const stationA = makeLinkedStation('W2PDL')
+    const stationB = makeLinkedStation('W2PDS')
+    link(stationA, stationB)
+
+    const original = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
+    stationB.rpc.setFileProvider(makeFileProvider([{ name: 'p.bin', info: '10 B', data: original }]))
+
+    const phases: string[] = []
+    stationA.fileTransfer.setOnPhase((_sessionId, phase) => phases.push(phase))
+
+    let offeredSessionId: number | null = null
+    stationA.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      offeredSessionId = sessionId
+    })
+
+    const result = await stationA.rpc.pullFile('W2PDS', 'p.bin')
+    expect(result).toEqual({ ok: true, message: 'OK' })
+
+    // Nothing in this test calls acceptOffer(): the app's Download button goes through
+    // handleIncoming, which answers the offer by itself. A row that only reaches
+    // 'complete' because something else called acceptOffer is the difference between a
+    // passing unit test and a download that lands on disk in the browser.
+    await vi.waitFor(() => expect(phases).toContain('complete'), { timeout: 10000 })
+    expect(phases).toEqual(['awaiting-block', 'transferring', 'complete'])
+    expect(stationA.fileTransfer.getTransfer(offeredSessionId!)?.direction).toBe('receive')
+
+    // These are the bytes the Files tab hands to the shared folder, inflated through both
+    // compression layers — the only place a download can be checked without a real browser.
     expect(stationA.fileTransfer.getCompletedData(offeredSessionId!)).toEqual(original)
   }, 15000)
 

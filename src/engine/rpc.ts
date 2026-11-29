@@ -322,7 +322,14 @@ export class RPCEngine {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingCalls.delete(ident)
-        reject(new Error(`RPC ${jobType} to ${dest} timed out`))
+        reject(
+          new Error(
+            `RPC ${jobType} to ${dest} timed out after ${Math.round(RPC_TIMEOUT_MS / 1000)}s — ` +
+              `no reply from that station. A reply from a different station is ignored as an ` +
+              `overheard answer on a shared channel, so this is not "the network answered": only ` +
+              `${dest} can answer it, and RPC has no retransmission, so a single lost request ends here.`,
+          ),
+        )
       }, RPC_TIMEOUT_MS)
 
       this.pendingCalls.set(ident, { resolve, reject, timeout, dest })

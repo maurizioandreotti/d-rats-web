@@ -2,16 +2,64 @@ import type { DDT2Frame } from '../types'
 import { SessionManager } from './session-mgr'
 import { SESSION_TYPE_FILEXFER } from './control'
 import { deflate, inflate } from './ddt2'
+import type { DecodeFailureReason } from './decode-failure'
 
-export const FILE_BLOCK_SIZE = 1024
-export const FILE_WINDOW_SIZE = 8
+// Block size is a wire parameter, not a local one: a block is an opaque byte slice of one
+// continuous zlib stream with no size field in the frame, so a peer decodes whatever it is
+// given and the receiver reassembles by accumulating. That is why any size the reference
+// accepts is compatible — `config_defaults.py` ships 512 and its config UI allows 32–4096 in
+// steps of 32 (`dratstransferspanel.py`), and we default to that 512 because it is what a peer
+// left on its factory settings already has: a value the two ends disagree on cannot be detected
+// from the wire. The smaller end of the same range is what matters on a weak RF path — the link
+// measured on 2026-11-29 delivered ~120 bytes per attempt, so a 1 KB block could never complete
+// while a 128-byte one can. Clamped to the reference's range so nothing we send is a value a
+// real D-RATS peer would reject.
+export const DEFAULT_FILE_BLOCK_SIZE = 512
+export const FILE_BLOCK_SIZE_MIN = 32
+export const FILE_BLOCK_SIZE_MAX = 4096
+// stateful.py's `outlimit` (`ddt_block_outlimit`, UI range 1–32). The window is still capped
+// by the reference's 4 KB hard limit: `min(outlimit, 4096 / block_size)`, floor 2. D-RATS ships
+// 4 as the configured default, so we use 4 — stateful.py's code default of 8 is only what a
+// session falls back to when the config value is missing.
+export const DEFAULT_PIPELINE_BLOCKS = 4
+export const PIPELINE_BLOCKS_MIN = 1
+export const PIPELINE_BLOCKS_MAX = 32
+// There is no FILE_BLOCK_SIZE constant any more: the size is a config value the peer must share,
+// so a hard-coded "default" here would read as if the engine still had one.
 export const FILE_MAX_RETRIES = 10
+
+// The clamping the reference's config UI applies, so the values stored, sent and shown are
+// always ones a real D-RATS peer would accept.
+export function clampBlocksize(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_FILE_BLOCK_SIZE
+  return Math.min(FILE_BLOCK_SIZE_MAX, Math.max(FILE_BLOCK_SIZE_MIN, Math.round(value / 32) * 32))
+}
+
+export function clampPipelineBlocks(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_PIPELINE_BLOCKS
+  return Math.min(PIPELINE_BLOCKS_MAX, Math.max(PIPELINE_BLOCKS_MIN, Math.round(value)))
+}
+
+// The reference's own window cap (stateful.py: `hardlimit = (1 << 12) / block_size`), floor 2.
+export function windowBlocksFor(blockSize: number, pipeline: number): number {
+  return Math.max(2, Math.min(pipeline, Math.floor(4096 / blockSize)))
+}
 // Base REQACK wait, in ms — D-RATS's stateful.py grows this per attempt
 // (4s, 8s, 12s, 16s... i.e. base * (attempt+1)) rather than using a fixed
 // wait, since a real half-duplex radio link's round trip can easily exceed
 // a short fixed timeout, causing spurious retries.
 export const FILE_MIN_TIMEOUT_MS = 4000
 export const FILE_OFFER_RESPONSE_TIMEOUT_MS = 20000
+// Plain-language reading of each decode failure, used in a transfer's cause line so the
+// operator can act from one log entry: which of these is a bit flip, which is lost bytes,
+// and which is a wrong zlib stream. See decode-failure.ts for the per-frame detail.
+const DECODE_REASON_MEANING: Record<DecodeFailureReason, string> = {
+  magic: 'frame did not start with the DDT2 magic byte',
+  'short-header': 'frame was too short to contain a header',
+  truncated: 'frame arrived cut short',
+  crc: 'checksum mismatch (a bit flipped inside the frame)',
+  inflate: 'checksum was right, only the zlib stream failed',
+}
 // stateful.py has no handshake timeout of its own; its worker falls into the "deep
 // sleep" (IDLE_TIMEOUT = 90s) once nothing is outstanding and closes the session if
 // nothing wakes it. This is the same bound, so a receive-side stall ends with a
@@ -122,6 +170,17 @@ interface TransferState {
   // the first block arrives, so the offer block itself never triggers a reset.
   lastSeq: number
   receivedBytes: number
+  // What the wire actually delivered for this transfer, kept so a failure can name the
+  // cause the engine saw instead of a guess. `framesSeen` counts decoded frames on this
+  // session, `undecodable` counts spans attributed to it that could not be read. The two
+  // read completely differently in a field log: "answered but nothing arrived" is silence,
+  // "answered and the long frames never decoded" is a path that cannot carry a block — and
+  // only the second one tells the operator to lower the block size.
+  framesSeen: number
+  undecodable: Map<DecodeFailureReason, number>
+  // The last answer the peer gave, in the form that changes the diagnosis: an empty ACK
+  // proves it reads us, no answer at all proves it does not.
+  lastAnswer: 'empty_ack' | 'acked' | 'silent' | null
 }
 
 export class FileTransferEngine {
@@ -137,6 +196,11 @@ export class FileTransferEngine {
   // schedule, which no unit test can wait out.
   private minTimeoutMs = FILE_MIN_TIMEOUT_MS
   private idleTimeoutMs = FILE_IDLE_TIMEOUT_MS
+  // Block size and outstanding window come from config (the wire parameter a real D-RATS
+  // peer also has to be set to), defaulted to the reference's values. Clamped to the
+  // reference's UI range so nothing we put on the wire is outside what D-RATS accepts.
+  private blockSize = DEFAULT_FILE_BLOCK_SIZE
+  private pipelineBlocks = DEFAULT_PIPELINE_BLOCKS
   // Acks/replies can arrive before the code that's about to wait for them
   // gets a chance to register a waiter (the peer may process and respond to
   // a request within the same synchronous callback chain that sent it). Both
@@ -174,6 +238,9 @@ export class FileTransferEngine {
         expectedSeq: 0,
         lastSeq: -1,
         receivedBytes: 0,
+        framesSeen: 0,
+        undecodable: new Map(),
+        lastAnswer: null,
       })
     })
   }
@@ -224,6 +291,76 @@ export class FileTransferEngine {
     if (opts.idleTimeoutMs !== undefined) this.idleTimeoutMs = opts.idleTimeoutMs
   }
 
+  // Clamped to the reference's ranges (config UI: block size 32–4096 in steps of 32,
+  // pipeline blocks 1–32). A peer's block size cannot be negotiated on the wire, so the
+  // clamping is what keeps us inside the values a real D-RATS installation accepts.
+  setBlockParams(opts: { blockSizeBytes?: number; pipelineBlocks?: number }): void {
+    if (opts.blockSizeBytes !== undefined) this.blockSize = clampBlocksize(opts.blockSizeBytes)
+    if (opts.pipelineBlocks !== undefined) this.pipelineBlocks = clampPipelineBlocks(opts.pipelineBlocks)
+  }
+
+  // stateful.py's queue_next(): `min(out_limit, 4096 / block_size)`, floor 2.
+  private windowSize(): number {
+    return windowBlocksFor(this.blockSize, this.pipelineBlocks)
+  }
+
+  // A span that could not be read is attributed to a transfer when its header named this
+  // session — that is the only attribution the wire allows. Without this the failure could
+  // only say "the peer stopped answering", which is false on a link that keeps answering
+  // requests while its data blocks arrive damaged.
+  noteDecodeFailure(sessionId: number, reason: DecodeFailureReason): void {
+    const state = this.activeTransfers.get(sessionId)
+    if (!state) return
+    state.undecodable.set(reason, (state.undecodable.get(reason) ?? 0) + 1)
+  }
+
+  // What the peer's last answer proved about the direction it received us in: silence means
+  // our frames are not reaching it, an empty ACK means it read the request but not the block,
+  // an ACK that covers a block means it has that block. The three read as three different
+  // faults in a field log, so the line has to say which one happened.
+  private peerAnswerState(state: TransferState): string {
+    if (state.lastAnswer === 'acked') return `${state.destStation} acknowledged our request`
+    if (state.lastAnswer === 'empty_ack')
+      return `${state.destStation} answered with an ACK that acks nothing, so it read the request but not the block`
+    return `${state.destStation} never answered the request for those blocks`
+  }
+
+  // The receive side's cause, read from the counters instead of assumed from the timeout:
+  // undecodable spans means the air path cannot carry a full block, silence means the peer
+  // really stopped answering, an ack that covers nothing means the peer read our answer but
+  // never confirmed it. The recommended action follows from the reason, because those three
+  // faults are fixed differently.
+  private receiveIdleCause(state: TransferState): string {
+    if (state.undecodable.size > 0) {
+      const top = Array.from(state.undecodable.entries()).sort((a, b) => b[1] - a[1])[0]
+      const meaning = top ? DECODE_REASON_MEANING[top[0]] : 'unreadable spans'
+      return `spans attributed to this session could not be read (${meaning}), ` +
+        'so the link is not carrying whole blocks — lower the block size on both sides'
+    }
+    if (state.lastAnswer === 'empty_ack') {
+      return 'the peer kept answering with an ACK that acks nothing, so it never received our answer block'
+    }
+    if (state.lastAnswer === 'silent') return 'nothing answered during the wait'
+    return 'the peer answered but never sent a data block'
+  }
+
+  // The counters in words, in the order that matters for a field test: what the peer proved
+  // about the direction it receives us in, then what arrived here and what could not be read.
+  private wireObservation(state: TransferState): string {
+    const parts: string[] = []
+    if (state.lastAnswer) parts.push(this.peerAnswerState(state))
+    if (state.framesSeen > 0) parts.push(`${state.framesSeen} frame(s) arrived on this session`)
+    if (state.undecodable.size > 0) {
+      const total = Array.from(state.undecodable.values()).reduce((a, b) => a + b, 0)
+      const reasons = Array.from(state.undecodable.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([reason, count]) => `${reason} x${count}`)
+        .join(', ')
+      parts.push(`${total} could not be read (${reasons})`)
+    }
+    return parts.length > 0 ? parts.join(', ') : 'nothing arrived on this session'
+  }
+
   // Every phase change goes through here, so the row in the UI can only ever show the
   // phase the engine is in. The row used to be set once at session establishment and
   // never moved, which is why a receive-side stall looked like a stuck progress bar.
@@ -258,6 +395,15 @@ export class FileTransferEngine {
     }
     this.pendingActivity.set(sessionId, activity)
 
+    // What the peer answered is the fact a failure line has to quote, so it is recorded as it
+    // happens rather than reconstructed at the end: an ack that covers our block, an ack that
+    // covers nothing, or silence. A data block is progress, not an answer, and is not counted
+    // as one here.
+    const state = this.activeTransfers.get(sessionId)
+    if (state && activity.kind !== 'data') {
+      state.lastAnswer = activity.acked.size > 0 ? 'acked' : activity.kind === 'ack' ? 'empty_ack' : 'silent'
+    }
+
     // The waiter decides whether this activity is progress; an ack for nothing is an
     // answer, not progress, so it stays pending and the wait runs out its own timeout.
     const waiter = this.activityWaiters.get(sessionId)
@@ -271,6 +417,10 @@ export class FileTransferEngine {
       this.onDrop?.(sessionId, frame.header.sourceStation, type)
       return
     }
+
+    // Any decoded frame on this session is evidence the peer is answering, whether it is a
+    // block, an ack or a request for an ack — so it counts even when it changes nothing.
+    state.framesSeen += 1
 
     if (type === STATEFUL_TYPE_DAT) {
       // stateful.py resets the received list when a block 0 arrives after a
@@ -580,7 +730,10 @@ export class FileTransferEngine {
     onWindowSent?: (sentBytes: number) => void,
   ): Promise<void> {
     const blocks = chunks.map((data) => ({ seq: this.nextSeq(state), data }))
-    const windowSize = Math.max(2, Math.min(FILE_WINDOW_SIZE, Math.floor(4096 / FILE_BLOCK_SIZE)))
+    // The window is reported in the failure lines as `<pipeline> blocks of <blocksize>`,
+    // because a stalled transfer is diagnosed by comparing this against the peer's own
+    // "Block size"/"Pipeline blocks" settings — the two have to be the same on a real link.
+    const windowSize = this.windowSize()
     const acked = new Set<number>()
     let base = 0
     let sentBytes = 0
@@ -620,17 +773,21 @@ export class FileTransferEngine {
         if (attempt >= FILE_MAX_RETRIES) {
           throw new Error(
             `File transfer to ${state.destStation} failed: no ACK for block(s) ` +
-              `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts`,
+              `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts ` +
+              `(${this.peerAnswerState(state)}; window ${windowSize} x ${this.blockSize} bytes)`,
           )
         }
         if (Date.now() > deadline) {
           const cause = resends > 0
-            ? `the peer answered ${resends} time(s) without ever receiving the block`
+            ? `the peer answered ${resends} time(s) without ever acknowledging the block — ` +
+              'retransmitting the same block cannot recover it if the peer never receives it'
             : 'the peer stopped answering'
           throw new Error(
             `File transfer to ${state.destStation} failed: no progress on block(s) ` +
               `[${pending.map((b) => b.seq).join(', ')}] for ` +
-              `${Math.round(this.idleTimeoutMs / 1000)}s (${cause})`,
+              `${Math.round(this.idleTimeoutMs / 1000)}s (${cause}; ` +
+              `what arrived here: ${this.wireObservation(state)}; ` +
+              `we are sending ${windowSize} blocks of ${this.blockSize} bytes — check the peer's Block size)`,
           )
         }
 
@@ -655,6 +812,7 @@ export class FileTransferEngine {
           reported = true
           this.onNoAck?.(state.sessionId, state.destStation, wanted, result.frameSeen ? 'empty_ack' : 'silent')
         }
+        state.lastAnswer = result.seqs.size > 0 ? 'acked' : result.frameSeen ? 'empty_ack' : 'silent'
         for (const s of result.seqs) acked.add(s)
 
         // stateful.py's accounting: recv_blocks() clears waiting_for_ack and zeros
@@ -711,6 +869,9 @@ export class FileTransferEngine {
       expectedSeq: 0,
       lastSeq: -1,
       receivedBytes: 0,
+      framesSeen: 0,
+      undecodable: new Map(),
+      lastAnswer: null,
     }
     this.activeTransfers.set(sessionId, state)
     // Reported explicitly rather than through setPhase: the state is constructed in this
@@ -746,7 +907,10 @@ export class FileTransferEngine {
       throw new Error(
         cancelled
           ? `File transfer to ${dest} was cancelled`
-          : `File transfer to ${dest} failed: no response to offer (rejected or timed out)`,
+          : `File transfer to ${dest} failed: the offer was acknowledged but ` +
+            `no answer arrived from ${dest} within ${Math.round(FILE_OFFER_RESPONSE_TIMEOUT_MS / 1000)}s ` +
+            `(D-RATS has no reject path, so its "OK" was either lost on the link or never sent — ` +
+            `what arrived here: ${this.wireObservation(state)})`,
       )
     }
 
@@ -764,8 +928,8 @@ export class FileTransferEngine {
 
     const remaining = compressed.slice(offset)
     const chunks: Uint8Array[] = []
-    for (let i = 0; i < remaining.length; i += FILE_BLOCK_SIZE) {
-      chunks.push(remaining.slice(i, i + FILE_BLOCK_SIZE))
+    for (let i = 0; i < remaining.length; i += this.blockSize) {
+      chunks.push(remaining.slice(i, i + this.blockSize))
     }
     console.log('[sendFile] starting data transfer', { chunks: chunks.length, sessionId })
 
@@ -829,8 +993,14 @@ export class FileTransferEngine {
   // a field test sees as a row stuck at 0% and cannot explain.
   private async awaitFirstBlock(state: TransferState, answerSeq: number, answer: Uint8Array): Promise<void> {
     const deadline = Date.now() + this.idleTimeoutMs
+    // The cause names what the wire actually did during the wait, not what a timeout would
+    // imply: "the peer stopped answering" is only true when nothing answered, and on the real
+    // link the peer kept answering while its data blocks arrived undecodable — a completely
+    // different fault, with a different fix.
     const idleReason = (cause: string) =>
-      `no data block from ${state.destStation} within ${Math.round(this.idleTimeoutMs / 1000)}s of our answer (${cause})`
+      `no data block from ${state.destStation} within ${Math.round(this.idleTimeoutMs / 1000)}s of our answer ` +
+      `(${cause}; what arrived here: ${this.wireObservation(state)}; ` +
+      `we read blocks of ${this.blockSize} bytes, so the peer has to be configured with the same value)`
     const stop = (reason: string) => {
       this.failTransfer(state, reason)
       void this.sessionManager.endSession(state.sessionId)
@@ -847,11 +1017,14 @@ export class FileTransferEngine {
     while (!this.isCancelled(state) && state.phase === 'awaiting-block') {
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
-        stop(idleReason('the peer stopped answering'))
+        stop(idleReason(this.receiveIdleCause(state)))
         return
       }
       if (attempt >= FILE_MAX_RETRIES) {
-        stop(`no ACK for our answer block from ${state.destStation} after ${FILE_MAX_RETRIES} requests`)
+        stop(
+          `no ACK for our answer block from ${state.destStation} after ${FILE_MAX_RETRIES} requests ` +
+            `(${this.peerAnswerState(state)})`,
+        )
         return
       }
 

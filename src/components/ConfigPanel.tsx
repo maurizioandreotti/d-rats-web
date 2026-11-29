@@ -5,6 +5,14 @@ import { useState, useRef, useCallback } from 'react'
 import { MapContainer, TileLayer, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { toMaidenhead } from '../engine/gps'
+import {
+  clampBlocksize,
+  clampPipelineBlocks,
+  FILE_BLOCK_SIZE_MAX,
+  FILE_BLOCK_SIZE_MIN,
+  PIPELINE_BLOCKS_MAX,
+  PIPELINE_BLOCKS_MIN,
+} from '../engine/file'
 
 function PickerMap({ onPick }: { onPick: (lat: number, lon: number) => void }) {
   useMapEvents({
@@ -277,6 +285,42 @@ export function ConfigPanel() {
           A picked folder does not expose its absolute path to the page, so this is the path you
           record for it — the Files tab and the event log show it, and it travels with
           Export/Load Config.
+        </p>
+        <div className="form-row">
+          <label htmlFor="block-size">Block size</label>
+          <input
+            id="block-size"
+            type="number"
+            min={FILE_BLOCK_SIZE_MIN}
+            max={FILE_BLOCK_SIZE_MAX}
+            step={32}
+            value={config.blockSizeBytes}
+            onChange={(e) => updateConfig({ blockSizeBytes: clampBlocksize(Number(e.target.value)) })}
+          />
+        </div>
+        <p className="help-text">
+          Same range as D-RATS&apos;s config UI (32–4096, steps of 32). It is not negotiated on the
+          air, so both stations have to be set to the same number — a block is a byte slice of one
+          zlib stream with no size field in the frame. The DDT2 format does not cap it; the D-STAR
+          data channel does: ~29 payload bytes per frame, so a 1024-byte block is ~35 frames that
+          all have to arrive for the CRC to verify. On a link that only delivers ~120 bytes per
+          attempt, 1024 can never complete.
+        </p>
+        <div className="form-row">
+          <label htmlFor="pipeline-blocks">Pipeline blocks</label>
+          <input
+            id="pipeline-blocks"
+            type="number"
+            min={PIPELINE_BLOCKS_MIN}
+            max={PIPELINE_BLOCKS_MAX}
+            step={1}
+            value={config.pipelineBlocks}
+            onChange={(e) => updateConfig({ pipelineBlocks: clampPipelineBlocks(Number(e.target.value)) })}
+          />
+        </div>
+        <p className="help-text">
+          Blocks outstanding before an ack (D-RATS: 1–32). The reference still caps the window at
+          4 KB, i.e. min(this, 4096 / block size) with a floor of 2.
         </p>
         <div className="form-row">
           <label htmlFor="allow-remote-files">Remote file transfers</label>

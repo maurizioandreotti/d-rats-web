@@ -1,6 +1,13 @@
 import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
-import { FileTransferEngine, FILE_MAX_RETRIES } from './file'
+import {
+  FileTransferEngine,
+  FILE_MAX_RETRIES,
+  DEFAULT_FILE_BLOCK_SIZE,
+  clampBlocksize,
+  clampPipelineBlocks,
+  windowBlocksFor,
+} from './file'
 import { SESSION_CONTROL } from './ddt2'
 import type { DDT2Frame } from '../types'
 
@@ -84,8 +91,8 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     stationB.fileTransfer.setOnOffer(() => {})
 
     // Genuinely random (not just permuted-but-cyclical) so deflate can't
-    // collapse it into a single transport window (4 blocks * 1024 bytes) —
-    // a repeating byte pattern compresses so well it fits in one window
+    // collapse it into a single transport window (4 blocks * 512 bytes at the
+    // default) — a repeating byte pattern compresses so well it fits in one window
     // regardless of whether the fix works, masking the bug this guards.
     const original = new Uint8Array(20000)
     crypto.getRandomValues(original)
@@ -463,6 +470,118 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     expect(dataPasses).toBeGreaterThan(1)
     expect(dataPasses).toBeLessThanOrEqual(FILE_MAX_RETRIES + 2)
     expect(failures).toHaveLength(1)
-    expect(failures[0]).toMatch(/without ever receiving the block/)
+    expect(failures[0]).toMatch(/without ever acknowledging the block/)
+    // The line has to say which of the two it is: an empty ACK proves the peer reads us,
+    // silence proves it does not, and the two are fixed differently.
+    expect(failures[0]).toMatch(/answered with an ACK that acks nothing/)
+    expect(failures[0]).toMatch(/frame\(s\) arrived on this session/)
   }, 20000)
+
+  it('sends blocks of the configured size, the value the peer must be set to as well', async () => {
+    const stationA = makeLinkedStation('W1BS1')
+    const stationB = makeLinkedStation('W1BS2')
+
+    // 128 is inside the reference's config UI range (32–4096, steps of 32) and is the size
+    // that has a chance on a link which cannot carry a whole 1 KB block: a block is one
+    // DDT2 frame, and on the D-STAR data channel that frame is split into ~29-byte TDAT
+    // frames, all of which have to arrive for the CRC over the block to verify.
+    stationA.fileTransfer.setBlockParams({ blockSizeBytes: 128 })
+
+    const wireBlocks: number[] = []
+    link(stationA, stationB, (_from, frame) => {
+      // The offer is a data block too (block 0); only the file's own blocks are chunks.
+      if (frame.header.type === 4 && frame.header.seq !== 0) wireBlocks.push(frame.data.byteLength)
+    })
+
+    stationB.fileTransfer.setOnOffer(() => {})
+
+    // Random bytes so deflate cannot collapse the file into a single block.
+    const original = new Uint8Array(2000)
+    crypto.getRandomValues(original)
+    await stationA.fileTransfer.sendFile('blocks.bin', original, 'W1BS2')
+
+    expect(wireBlocks.length).toBeGreaterThan(4)
+    expect(wireBlocks.every((len) => len <= 128)).toBe(true)
+    expect(wireBlocks[0]).toBe(128)
+  }, 20000)
+
+  it('names the undecodable spans as the cause when the peer answers but its blocks never decode', async () => {
+    const stationA = makeLinkedStation('W1CF1')
+    const stationB = makeLinkedStation('W1CF2')
+    // Both sides get the short bounds: A's send loop has to give up on its own, otherwise the
+    // detached worker keeps running after the assertions and holds the test open.
+    stationA.fileTransfer.setHandshakeTiming({ minTimeoutMs: 50, idleTimeoutMs: 1000 })
+    stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 50, idleTimeoutMs: 1000 })
+
+    const failures: string[] = []
+    const localIds: Record<string, number> = {}
+    stationB.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+
+    // The shape the field link showed: the small request frames arrive every pass, the
+    // ~1 KB data block never decodes. Attribution comes from the span's header, so the
+    // count belongs to this transfer — and "the peer stopped answering" would be a lie,
+    // because it kept answering.
+    const forward = async (
+      from: ReturnType<typeof makeLinkedStation>,
+      to: ReturnType<typeof makeLinkedStation>,
+      frame: DDT2Frame,
+    ) => {
+      if (frame.header.sessionId !== SESSION_CONTROL) {
+        localIds[from.sessionMgr.getStation()] = frame.header.sessionId
+      }
+      await to.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await to.fileTransfer.handleIncoming(frame)
+    }
+
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      if (frame.header.type === 4 && frame.header.seq !== 0) {
+        stationB.fileTransfer.noteDecodeFailure(frame.header.sessionId, 'truncated')
+        return
+      }
+      // Our answer is never acked here, so the watchdog stays in the loop and its cause is
+      // read from the counters rather than from the timeout.
+      if (frame.header.type === 1) return
+      forward(stationA, stationB, frame)
+    })
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationA.sessionMgr.getStation()) return
+      forward(stationB, stationA, frame)
+    })
+
+    stationB.fileTransfer.setOnOffer(() => {})
+    // Not awaited: the send side fails on its own short idle bound, and the test only needs
+    // B's cause line.
+    void stationA.fileTransfer.sendFile('corrupt.bin', new Uint8Array([1, 2, 3]), 'W1CF2').catch(() => {})
+
+    await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 5000 })
+    expect(failures[0]).toMatch(/could not be read \(truncated x\d+\)/)
+    expect(failures[0]).toMatch(/lower the block size on both sides/)
+    expect(failures[0]).toMatch(/arrived on this session/)
+
+    // Close both sides so no worker is left running when the test ends. Session ids are
+    // directional, so each side is cancelled with its own id.
+    const idA = localIds[stationA.sessionMgr.getStation()]
+    const idB = localIds[stationB.sessionMgr.getStation()]
+    if (idA !== undefined) stationA.fileTransfer.cancelTransfer(idA)
+    if (idB !== undefined) stationB.fileTransfer.cancelTransfer(idB)
+  }, 20000)
+})
+
+describe('block-size clamping (the reference config UI ranges)', () => {
+  it('keeps the values inside the ranges a real D-RATS peer would accept', () => {
+    // dratstransferspanel.py: add_numeric(32, 4096, 32) and add_numeric(1, 32)
+    expect(clampBlocksize(1000)).toBe(992)
+    expect(clampBlocksize(8)).toBe(32)
+    expect(clampBlocksize(5000)).toBe(4096)
+    expect(clampBlocksize(Number.NaN)).toBe(DEFAULT_FILE_BLOCK_SIZE)
+    expect(clampPipelineBlocks(40)).toBe(32)
+    expect(clampPipelineBlocks(0)).toBe(1)
+
+    // stateful.py's hardlimit is 4096 / block_size with a floor of 2, so a big block
+    // shrinks the window even when the configured pipeline is large.
+    expect(windowBlocksFor(512, 8)).toBe(8)
+    expect(windowBlocksFor(1024, 8)).toBe(4)
+    expect(windowBlocksFor(4096, 32)).toBe(2)
+  })
 })

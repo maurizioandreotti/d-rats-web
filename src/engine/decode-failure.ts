@@ -51,7 +51,14 @@ export function describeDecodeFailure(
 
   let detail: string
   if (!failure.header) {
-    detail = failure.reason === 'magic' ? 'first byte is not 0xDD/0x22' : 'no readable header'
+    // Both of these are read from the hex that follows: a 'magic' failure means the span did
+    // not start at a frame boundary — bytes were lost before the header, or the first byte of
+    // the header is damaged — which on a real link is the signature of a block arriving
+    // broken rather than of a wrong decoder.
+    detail =
+      failure.reason === 'magic'
+        ? 'first byte is not 0xDD/0x22, so the span does not start at a frame boundary'
+        : 'span is shorter than the 25-byte DDT2 header'
   } else {
     const h = failure.header
     // seq is in the line because a field test compares this against what the

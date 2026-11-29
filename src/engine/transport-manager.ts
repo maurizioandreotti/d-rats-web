@@ -4,20 +4,34 @@ import { RatflectorConnection } from './ratflector'
 import { parseIcomGps, parseRawNmeaGps } from './gps'
 import { SESSION_CHAT } from './ddt2'
 import { describeDecodeFailure } from './decode-failure'
+import type { DecodeFailure } from './decode-failure'
 import type { DDT2Frame, PortConfig } from '../types'
 import { usePortStore } from '../store/port-store'
 import { useStationStore } from '../store/station-store'
 import { useEventStore } from '../store/event-store'
 
 export type FrameHandler = (frame: DDT2Frame, portName: string) => void
+// A decode failure is logged per span, but a transfer needs the count: that is what tells
+// "the peer stopped answering" apart from "the peer keeps answering and its blocks never
+// decode", and the two have different fixes.
+export type DecodeFailureHandler = (failure: DecodeFailure, portName: string) => void
 
 export class TransportManager {
   private serialTransports = new Map<string, { serial: RadioSerial; transport: Transport }>()
   private ratflectorTransports = new Map<string, RatflectorConnection>()
   private onFrame: FrameHandler | null = null
+  private onDecodeFailure: DecodeFailureHandler | null = null
 
   setOnFrame(handler: FrameHandler): void {
     this.onFrame = handler
+  }
+
+  setOnDecodeFailure(handler: DecodeFailureHandler): void {
+    this.onDecodeFailure = handler
+  }
+
+  private noteDecodeFailure(failure: DecodeFailure, portName: string): void {
+    this.onDecodeFailure?.(failure, portName)
   }
 
   private handleRawGps(text: string, portName: string): void {
@@ -133,6 +147,7 @@ export class TransportManager {
           text: describeDecodeFailure(name, rawFrame, failure),
           type: 'raw',
         })
+        this.noteDecodeFailure(failure, name)
       })
 
       const baudRate = config.serial?.baudRate ?? 9600
@@ -189,6 +204,7 @@ export class TransportManager {
           text: describeDecodeFailure(name, rawFrame, failure),
           type: 'raw',
         })
+        this.noteDecodeFailure(failure, name)
       })
 
       await conn.connect(rf.host, rf.port, rf.callsign, rf.password, rf.bridgeUrl)

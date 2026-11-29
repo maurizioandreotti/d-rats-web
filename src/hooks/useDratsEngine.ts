@@ -168,6 +168,21 @@ export function useDratsEngine() {
     chatRef.current = chat
 
     const fileTransfer = new FileTransferEngine(sessionMgr)
+    // Block size and pipeline come from config, clamped to the reference's ranges. A peer's
+    // block size is not negotiated on the wire, so this is the number both ends have to share
+    // for a block to mean the same thing on both sides.
+    fileTransfer.setBlockParams({
+      blockSizeBytes: config.blockSizeBytes,
+      pipelineBlocks: config.pipelineBlocks,
+    })
+    // Attribute an undecodable span to the transfer its header names, so a failure can report
+    // how many frames arrived and how many could not be read instead of assuming the peer
+    // stopped answering. A span with no readable header cannot be attributed to anything.
+    transportMgr.setOnDecodeFailure((failure) => {
+      const sessionId = failure.header?.sessionId
+      if (sessionId === undefined) return
+      fileTransfer.noteDecodeFailure(sessionId, failure.reason)
+    })
     fileTransfer.setOnOffer((filename, size, sessionId, fromStation) => {
       // If we asked for this file from the Remote pane, a pending row already exists
       // for it (created when the request was sent, sessionId -1): fill that row
@@ -378,7 +393,19 @@ export function useDratsEngine() {
     })
 
     initializedRef.current = true
-  }, [config.myCallsign, config.pingInfo, addChatMessage, addPing, updateStation, setStationPosition, addTransfer, updateTransfer, handleFrame])
+  }, [
+    config.myCallsign,
+    config.pingInfo,
+    config.blockSizeBytes,
+    config.pipelineBlocks,
+    addChatMessage,
+    addPing,
+    updateStation,
+    setStationPosition,
+    addTransfer,
+    updateTransfer,
+    handleFrame,
+  ])
 
   const connectPort = useCallback(
     async (name: string, config: PortConfig) => {
@@ -414,6 +441,16 @@ export function useDratsEngine() {
     // and any remote peer's replies get addressed to the wrong callsign.
     sessionMgrRef.current?.setStation(config.myCallsign || 'N0CALL')
   }, [config.myCallsign])
+
+  useEffect(() => {
+    // The engine sends with whatever it was constructed with, so a change in the config panel
+    // has to reach it: a block size the two ends disagree on is the fault a field test cannot
+    // see from the wire, because a block carries no size field.
+    fileRef.current?.setBlockParams({
+      blockSizeBytes: config.blockSizeBytes,
+      pipelineBlocks: config.pipelineBlocks,
+    })
+  }, [config.blockSizeBytes, config.pipelineBlocks])
 
   const autoConnectRan = useRef(false)
 

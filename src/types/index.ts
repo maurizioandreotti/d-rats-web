@@ -152,6 +152,16 @@ export interface AppConfig {
   // Matches D-RATS's remote_admin_passwd — empty means remote delete is
   // always rejected regardless of what a request sends.
   remoteDeletePassword: string
+  // D-RATS's settings.ddt_block_size (config UI: 32–4096, steps of 32, default 512).
+  // A block is an opaque slice of one zlib stream with no size field on the wire, so the
+  // value cannot be negotiated: both ends have to be configured with the same number.
+  // The reference's own hard limit is the 4 KB outstanding window, not the frame format —
+  // what caps a block in practice is the D-STAR data channel, which carries ~29 payload
+  // bytes per frame, so a 1 KB block is ~35 frames that all have to arrive.
+  blockSizeBytes: number
+  // D-RATS's settings.ddt_block_outlimit (config UI: 1–32, default 4): blocks outstanding
+  // before an ack, still capped by the reference's 4 KB window.
+  pipelineBlocks: number
   // D-RATS's download_dir equivalent. A picked folder handle does not expose
   // its absolute path to the page, so this is the path the operator records for
   // the shared folder: it is what the Files tab and the event log display.

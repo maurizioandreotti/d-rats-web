@@ -9,6 +9,7 @@ import { useEventStore } from '../store/event-store'
 import type { FileTransferEngine } from '../engine/file'
 import type { RPCEngine } from '../engine/rpc'
 import { formatFileSize as formatSize } from '../utils/format'
+import { clampBlocksize, clampPipelineBlocks, windowBlocksFor } from '../engine/file'
 import { SharedFiles } from './SharedFiles'
 import { RemoteBrowser } from './RemoteBrowser'
 
@@ -33,6 +34,11 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   const config = useConfigStore((s) => s.config)
   const portStatuses = usePortStore((s) => s.statuses)
   const connectedPorts = config.ports.filter((p) => portStatuses[p.name] === 'connected')
+
+  // Clamped the same way the engine clamps them, so the numbers shown here are the ones that go
+  // on the wire and the ones the failure lines quote.
+  const blockSizeBytes = clampBlocksize(config.blockSizeBytes)
+  const windowBlocks = windowBlocksFor(blockSizeBytes, clampPipelineBlocks(config.pipelineBlocks))
 
   // Shared between the Local pane (Upload target) and the Remote pane
   // (Connect/Download/Delete target) — one station selector drives both,
@@ -118,6 +124,14 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
             </button>
           )}
         </div>
+
+        {/* The failure lines quote the block size we are sending with, so the active values have
+            to be visible here. These are the clamped config values the engine is set from, so the
+            numbers on screen are the numbers on the wire. */}
+        <p className="help-text">
+          Active block size {blockSizeBytes} bytes, window {windowBlocks} blocks. The peer must be
+          set to the same block size — it is not negotiated on the air.
+        </p>
 
         {transfers.length === 0 && (
           <p className="empty-state">No file transfers yet.</p>

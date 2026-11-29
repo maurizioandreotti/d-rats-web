@@ -343,7 +343,11 @@ export class SessionManager {
     }
 
     this.sessions.delete(localId)
-    throw new Error(`No response establishing session with ${destStation}`)
+    throw new Error(
+      `No session established with ${destStation} after ${this.newSessionRetries} control-channel ` +
+        `requests — nothing answered, so either the peer did not hear us or it is not running a ` +
+        `negotiated session (chat and RPC use fixed session ids and never ack these)`,
+    )
   }
 
   async endSession(localId: number): Promise<void> {

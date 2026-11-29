@@ -29,8 +29,15 @@ export {
   CHAT_TYPE_STATUS,
 } from './chat'
 export {
-  FILE_BLOCK_SIZE,
-  FILE_WINDOW_SIZE,
+  DEFAULT_FILE_BLOCK_SIZE,
+  DEFAULT_PIPELINE_BLOCKS,
+  FILE_BLOCK_SIZE_MIN,
+  FILE_BLOCK_SIZE_MAX,
+  PIPELINE_BLOCKS_MIN,
+  PIPELINE_BLOCKS_MAX,
+  clampBlocksize,
+  clampPipelineBlocks,
+  windowBlocksFor,
   FILE_MAX_RETRIES,
   FILE_MIN_TIMEOUT_MS,
 } from './file'

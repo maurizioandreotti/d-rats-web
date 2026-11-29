@@ -1,5 +1,6 @@
 import { computeCrc } from './crc'
 import { yencode, ydecode } from './yencode'
+import type { DecodeFailure } from './decode-failure'
 import type { DDT2Frame } from '../types'
 
 export const ENCODED_HEADER = new Uint8Array([0x5b, 0x53, 0x4f, 0x42, 0x5d])
@@ -25,7 +26,7 @@ function padCallsign(call: string): Uint8Array {
   return bytes.slice(0, 8)
 }
 
-function trimCallsign(bytes: Uint8Array<ArrayBuffer>): string {
+function trimCallsign(bytes: Uint8Array): string {
   const cleaned = bytes.filter((b) => b !== 0x7e)
   const decoder = new TextDecoder()
   return decoder.decode(cleaned)
@@ -64,8 +65,12 @@ export async function deflate(data: Uint8Array): Promise<Uint8Array> {
 export async function inflate(data: Uint8Array): Promise<Uint8Array> {
   const cs = new DecompressionStream('deflate')
   const writer = cs.writable.getWriter()
-  void writer.write(data as Uint8Array<ArrayBuffer>)
-  void writer.close()
+  // A corrupt stream rejects the read *and* the write. Without a catch on the
+  // write, that second rejection escapes as an unhandled one — the caller already
+  // handles the read failure, so the write side has to be quiet. This is what a
+  // peer sending a frame whose payload is not a zlib stream does to us.
+  writer.write(data as Uint8Array<ArrayBuffer>).catch(() => {})
+  writer.close().catch(() => {})
   return drain(cs.readable)
 }
 
@@ -109,18 +114,25 @@ export async function encodeFrame(
   return result
 }
 
-export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | null> {
+// decodeAttempt() is decodeFrame() plus the reason a span failed, so a field log
+// can tell a damaged frame from a truncated one — see decode-failure.ts.
+export interface DecodeAttempt {
+  frame: DDT2Frame | null
+  failure: DecodeFailure | null
+}
+
+export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt> {
   const sobIndex = findSequence(wireData, ENCODED_HEADER)
-  if (sobIndex === -1) return null
+  if (sobIndex === -1) return { frame: null, failure: { reason: 'short-header' } }
 
   const eobIndex = findSequence(wireData, ENCODED_TRAILER, sobIndex + ENCODED_HEADER.length)
-  if (eobIndex === -1) return null
+  if (eobIndex === -1) return { frame: null, failure: { reason: 'short-header' } }
 
   const payloadStart = sobIndex + ENCODED_HEADER.length
   const encodedPayload = wireData.slice(payloadStart, eobIndex)
   const decoded = ydecode(encodedPayload)
 
-  if (decoded.length < HEADER_SIZE) return null
+  if (decoded.length < HEADER_SIZE) return { frame: null, failure: { reason: 'short-header' } }
 
   const dv = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength)
   const magic = dv.getUint8(0)
@@ -131,7 +143,7 @@ export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | nul
   } else if (magic === MAGIC_UNCOMPRESSED) {
     compressed = false
   } else {
-    return null
+    return { frame: null, failure: { reason: 'magic' } }
   }
 
   const seq = dv.getUint16(1, false)
@@ -143,8 +155,24 @@ export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | nul
   const dStationRaw = decoded.slice(17, 25)
   const payload = decoded.slice(HEADER_SIZE, HEADER_SIZE + length)
 
-  const sStation = trimCallsign(sStationRaw)
-  const dStation = trimCallsign(dStationRaw)
+  const header = {
+    magic,
+    seq,
+    sessionId,
+    type,
+    checksum,
+    length,
+    sourceStation: trimCallsign(sStationRaw),
+    destStation: trimCallsign(dStationRaw),
+  }
+
+  // The reference unpacks with data = val[25:], so a span that ends early is a
+  // frame the peer never got whole; its CRC can never match. Reporting this as
+  // 'crc' would hide the only readable difference between a bit flip and a
+  // truncated frame.
+  if (payload.length !== length) {
+    return { frame: null, failure: { reason: 'truncated', header, received: payload.length } }
+  }
 
   const headerForCrc = new Uint8Array(HEADER_SIZE)
   headerForCrc.set(decoded.slice(0, 5), 0)
@@ -154,32 +182,29 @@ export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | nul
 
   const crcInput = concat(headerForCrc, payload)
   const computedCrc = computeCrc(crcInput)
-  if (computedCrc !== checksum) return null
+  if (computedCrc !== checksum) {
+    return { frame: null, failure: { reason: 'crc', header, received: payload.length, computed: computedCrc } }
+  }
 
   let data: Uint8Array
   if (compressed) {
     try {
       data = await inflate(payload)
     } catch {
-      return null
+      return { frame: null, failure: { reason: 'inflate', header, received: payload.length } }
     }
   } else {
     data = new Uint8Array(payload) as Uint8Array<ArrayBuffer>
   }
 
   return {
-    header: {
-      magic,
-      seq,
-      sessionId,
-      type,
-      checksum,
-      length,
-      sourceStation: sStation,
-      destStation: dStation,
-    },
-    data,
+    frame: { header, data },
+    failure: null,
   }
+}
+
+export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | null> {
+  return (await decodeAttempt(wireData)).frame
 }
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {

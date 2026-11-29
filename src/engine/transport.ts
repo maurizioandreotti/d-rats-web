@@ -1,5 +1,6 @@
 import { RadioSerial } from './serial'
-import { ENCODED_HEADER, ENCODED_TRAILER, decodeFrame, encodeFrame } from './ddt2'
+import { ENCODED_HEADER, ENCODED_TRAILER, decodeAttempt, encodeFrame } from './ddt2'
+import type { DecodeFailure } from './decode-failure'
 import type { DDT2Frame } from '../types'
 
 export class Transport {
@@ -8,7 +9,7 @@ export class Transport {
   private onFrame: ((frame: DDT2Frame) => void) | null = null
   private onGpsString: ((text: string) => void) | null = null
   private onRawText: ((text: string) => void) | null = null
-  private onDecodeError: ((rawFrame: Uint8Array) => void) | null = null
+  private onDecodeError: ((rawFrame: Uint8Array, failure: DecodeFailure) => void) | null = null
 
   constructor(serial: RadioSerial) {
     this.serial = serial
@@ -19,12 +20,13 @@ export class Transport {
     this.onFrame = cb
   }
 
-  // Fires when a complete [SOB]...[EOB] span was found but decodeFrame()
-  // couldn't make sense of it (CRC/yEnc/zlib mismatch). Without this, a
-  // failed decode was previously visible only in the browser console — a
-  // file transfer or chat message that never arrives looked identical to
-  // one that was silently dropped here.
-  setOnDecodeError(cb: (rawFrame: Uint8Array) => void): void {
+  // Fires when a complete [SOB]...[EOB] span was found but could not be
+  // decoded. Without this, a failed decode was previously visible only in the
+  // browser console — a file transfer or chat message that never arrives looked
+  // identical to one that was silently dropped here. The failure carries the
+  // reason (crc / truncated / inflate) and what the header claimed, which is how
+  // a field log tells a damaged frame from a truncated one.
+  setOnDecodeError(cb: (rawFrame: Uint8Array, failure: DecodeFailure) => void): void {
     this.onDecodeError = cb
   }
 
@@ -82,12 +84,12 @@ export class Transport {
       const remaining = this.buffer.slice(frameEnd)
       this.buffer = new Uint8Array(remaining)
 
-      decodeFrame(frameData).then((frame) => {
-        if (frame) {
-          this.onFrame?.(frame)
+      decodeAttempt(frameData).then((attempt) => {
+        if (attempt.frame) {
+          this.onFrame?.(attempt.frame)
         } else {
-          console.warn('[Transport] decodeFrame returned null — CRC, yEnc, or zlib mismatch')
-          this.onDecodeError?.(frameData)
+          console.warn('[Transport] decodeFrame returned null:', attempt.failure?.reason)
+          this.onDecodeError?.(frameData, attempt.failure!)
         }
       })
     }

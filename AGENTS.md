@@ -36,6 +36,7 @@ Port the D-RATS GTK desktop application to a browser-based PWA using React + Typ
 - `gps.ts` — NMEA/APRS/GPS-A parsing
 - `crc.ts` — CRC-CCITT (0x1021) implementation
 - `yencode.ts` — yEnc codec (banned bytes + escape handling)
+- `decode-failure.ts` — why a `[SOB]...[EOB]` span could not be decoded, as one readable event-log line: the reason (`crc` / `truncated` / `inflate`), what the header claimed, how many payload bytes actually arrived, and the span as received in hex
 
 ### UI Layer (`src/components/`)
 - `Layout.tsx` — Tab-based layout with station sidebar
@@ -90,6 +91,8 @@ Raw frame: struct.pack("!BHBBHH8s8s", magic, seq, session, type, checksum, lengt
 - yEnc is a pass-through: only the banned bytes (plus `=`) are escaped as `'=' + (byte + 64)`, so callsigns and the zlib header stay readable in a raw capture.
 - File-transfer blocks are compressed twice: the file layer compresses the file, the frame layer compresses the payload. The receiver inflates twice.
 - `src/engine/reference-vectors.test.ts` holds hard-coded wire vectors from the reference algorithms; they are what keep these three details pinned.
+- The encoder was checked against those algorithms directly (reference `calc_checksum` + `yencode_buffer` run over the frames our `encodeFrame()` produces): the checksum verifies byte-for-byte, so **a peer that rejects our frame is not seeing our codec's output** — it is seeing different bytes. A field log therefore has to say *how* a span failed, and `src/engine/decode-failure.ts` does that: `crc` (payload as long as the header claims, so a bit flip), `truncated` (fewer payload bytes than the header claims, so bytes lost or the span closed at a `[EOB]` that the payload happened to contain — yEnc bans `0xC0`/`0xDB`, not the marker bytes, so this is possible and the reference's `parse_blocks` cuts at the first EOB too), `inflate` (checksum right, zlib wrong). The log line prints the span as received, yEnc-escaped.
+- yEnc escaping means the wire stream never contains `0x11`/`0x13`, so XON/XOFF byte loss was never a candidate for the field stall; and a false `[EOB]` in a compressed payload is about 1 frame in 1e10, so it is not what the 2026-11-29 stall was — the small REQACK frames were accepted 22/22 while the ~71-73-byte data block failed 23/23, which is damage on the air path.
 ```
 
 ### Serial Connection

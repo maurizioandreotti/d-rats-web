@@ -1,4 +1,5 @@
-import { ENCODED_HEADER, ENCODED_TRAILER, decodeFrame, encodeFrame } from './ddt2'
+import { ENCODED_HEADER, ENCODED_TRAILER, decodeAttempt, encodeFrame } from './ddt2'
+import type { DecodeFailure } from './decode-failure'
 import type { DDT2Frame } from '../types'
 
 export type RatflectorStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
@@ -13,7 +14,7 @@ export class RatflectorConnection {
   private buffer = new Uint8Array(0)
   private onFrame: ((frame: DDT2Frame) => void) | null = null
   private onStatus: ((status: RatflectorStatus, message: string) => void) | null = null
-  private onDecodeError: ((rawFrame: Uint8Array) => void) | null = null
+  private onDecodeError: ((rawFrame: Uint8Array, failure: DecodeFailure) => void) | null = null
   private authenticated = false
   private errored = false
   private authQueue: Array<{ code: number; message: string }> = []
@@ -29,7 +30,7 @@ export class RatflectorConnection {
     this.onStatus = cb
   }
 
-  setOnDecodeError(cb: (rawFrame: Uint8Array) => void): void {
+  setOnDecodeError(cb: (rawFrame: Uint8Array, failure: DecodeFailure) => void): void {
     this.onDecodeError = cb
   }
 
@@ -278,11 +279,11 @@ export class RatflectorConnection {
       const frameData = this.buffer.slice(sobIdx, frameEnd)
       this.buffer = this.buffer.slice(frameEnd)
 
-      decodeFrame(frameData).then((frame) => {
-        if (frame) {
-          this.onFrame?.(frame)
+      decodeAttempt(frameData).then((attempt) => {
+        if (attempt.frame) {
+          this.onFrame?.(attempt.frame)
         } else {
-          this.onDecodeError?.(frameData)
+          this.onDecodeError?.(frameData, attempt.failure!)
         }
       })
     }

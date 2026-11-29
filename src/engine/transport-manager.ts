@@ -3,6 +3,7 @@ import { Transport } from './transport'
 import { RatflectorConnection } from './ratflector'
 import { parseIcomGps, parseRawNmeaGps } from './gps'
 import { SESSION_CHAT } from './ddt2'
+import { describeDecodeFailure } from './decode-failure'
 import type { DDT2Frame, PortConfig } from '../types'
 import { usePortStore } from '../store/port-store'
 import { useStationStore } from '../store/station-store'
@@ -126,10 +127,10 @@ export class TransportManager {
       transport.setOnFrame((frame) => this.onFrame?.(frame, name))
       transport.setOnGpsString((text) => this.handleRawGps(text, name))
       transport.setOnRawText((text) => this.handleRawText(text, name))
-      transport.setOnDecodeError((rawFrame) => {
+      transport.setOnDecodeError((rawFrame, failure) => {
         useEventStore.getState().addEvent({
           time: Date.now(),
-          text: `[Frame] Failed to decode a ${rawFrame.length}-byte frame on ${name} (CRC/yEnc/zlib mismatch) — dropped`,
+          text: describeDecodeFailure(name, rawFrame, failure),
           type: 'raw',
         })
       })
@@ -182,10 +183,10 @@ export class TransportManager {
       const conn = new RatflectorConnection()
       conn.setOnFrame((frame) => this.onFrame?.(frame, name))
       conn.setOnStatus((status, msg) => setStatus(name, status, msg))
-      conn.setOnDecodeError((rawFrame) => {
+      conn.setOnDecodeError((rawFrame, failure) => {
         useEventStore.getState().addEvent({
           time: Date.now(),
-          text: `[Frame] Failed to decode a ${rawFrame.length}-byte frame on ${name} (CRC/yEnc/zlib mismatch) — dropped`,
+          text: describeDecodeFailure(name, rawFrame, failure),
           type: 'raw',
         })
       })

@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
-import { FileTransferEngine } from './file'
+import { FileTransferEngine, FILE_MAX_RETRIES } from './file'
 import { SESSION_CONTROL } from './ddt2'
 import type { DDT2Frame } from '../types'
 
@@ -264,12 +264,14 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     expect(phases).toEqual(['offer-unacked'])
 
     // On a link where the offer does arrive, the states appear in order: the block
-    // is acknowledged first, and only then is the peer's answer awaited.
+    // is acknowledged first, and only then is the peer's answer awaited. These are the
+    // phases the UI row shows, so the whole sequence has to be right — the order is the
+    // point, and the row must not run ahead of the engine.
     link(stationA, stationB)
     const acknowledged: string[] = []
     stationA.fileTransfer.setOnPhase((_sessionId, phase) => acknowledged.push(phase))
     await stationA.fileTransfer.sendFile('ok.bin', new Uint8Array([1, 2, 3]), 'W1OOO')
-    expect(acknowledged).toEqual(['offer-unacked', 'awaiting-response'])
+    expect(acknowledged).toEqual(['offer-unacked', 'awaiting-response', 'transferring', 'complete'])
   }, 20000)
 
   it('acknowledges the peer\'s answer block, which is what stops a real peer retransmitting it', async () => {
@@ -298,5 +300,169 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
 
     // B was acked on the first request, so it had no reason to resend.
     expect(bAnswerBlocks).toEqual([0])
+  }, 20000)
+
+  it('retransmits our answer when the peer never received it, which is the other side\'s "Waiting for response"', async () => {
+    const stationA = makeLinkedStation('W1RRR')
+    const stationB = makeLinkedStation('W1SSS')
+
+    // The reference's schedule is 4s, 8s, 12s... which no unit test can wait out; only
+    // the scale is changed here, not the shape of the retry.
+    stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 100 })
+
+    const bAnswerBlocks: number[] = []
+    const bPhases: string[] = []
+    stationB.fileTransfer.setOnPhase((_sessionId, phase) => bPhases.push(phase))
+
+    // Only the first copy of B's answer is lost — exactly the single block the reference
+    // writes with `timeout=0`, and the reason the peer prints "Waiting for response" for
+    // 40 reads and then gives up. Everything else on the link works.
+    let lostAnswers = 0
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationA.sessionMgr.getStation()) return
+      if (frame.header.type === 4) bAnswerBlocks.push(frame.header.seq)
+      if (frame.header.type === 4 && lostAnswers === 0) {
+        lostAnswers++
+        return
+      }
+      await stationA.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationA.fileTransfer.handleIncoming(frame)
+    })
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    })
+
+    let offeredSessionId: number | null = null
+    stationB.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      offeredSessionId = sessionId
+    })
+
+    const original = new Uint8Array([5, 6, 7, 8])
+    await stationA.fileTransfer.sendFile('recovered.bin', original, 'W1SSS')
+
+    // The answer went out twice: the copy A never received, then the copy that did — A
+    // cannot ack a block it never had, so an empty ACK is what tells the watchdog to send
+    // the block again rather than just repeat the request.
+    expect(bAnswerBlocks).toEqual([0, 0])
+    // The row has to show where the transfer really sat, in order: the answer on the air,
+    // then data. This is the state a UI that reports "awaiting response" cannot show.
+    expect(bPhases).toEqual(['awaiting-block', 'transferring', 'complete'])
+    expect(stationB.fileTransfer.getCompletedData(offeredSessionId!)).toEqual(original)
+  }, 20000)
+
+  it('names the cause when the peer answers our answer but never sends the first block', async () => {
+    const stationA = makeLinkedStation('W1TTT')
+    const stationB = makeLinkedStation('W1UUU')
+    stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 100, idleTimeoutMs: 600 })
+
+    const failures: string[] = []
+    stationB.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+    const bPhases: string[] = []
+    stationB.fileTransfer.setOnPhase((_sessionId, phase) => bPhases.push(phase))
+
+    // The answer and the requests reach A, so A answers with a real ACK — but A's data
+    // blocks never arrive. An ack only proves the peer has our answer, not that it will
+    // ever send a block, so this is the case the idle window exists for: the transfer has
+    // to stop with a named cause instead of closing after the reference's deep sleep.
+    // Once the answer is acked there is nothing to resend, so this must be one long wait,
+    // not a request on every reply — against a peer that answers at once that would be a
+    // spin loop on the wire.
+    // The offer itself has to reach B: without it B never answers, and the phase the test
+    // is about (awaiting-block, then the named failure) is never entered.
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationA.sessionMgr.getStation()) return
+      await stationA.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationA.fileTransfer.handleIncoming(frame)
+    })
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      if (frame.header.type === 4 && frame.header.seq !== 0) return
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    })
+
+    stationB.fileTransfer.setOnOffer(() => {})
+    void stationA.fileTransfer.sendFile('never.bin', new Uint8Array([1, 2, 3]), 'W1UUU').catch(() => {})
+
+    // The idle window is the whole point of this test, so the wait has to be longer
+    // than the window itself rather than relying on vitest's 1s default.
+    await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 3000 })
+    expect(failures[0]).toMatch(/no data block from W1TTT within \d+s of our answer/)
+    expect(bPhases).toEqual(['awaiting-block', 'failed'])
+  }, 20000)
+
+  it('names the cause when nothing answers our answer at all', async () => {
+    const stationA = makeLinkedStation('W1VVV')
+    const stationB = makeLinkedStation('W1WWW')
+    stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 50, idleTimeoutMs: 6000 })
+
+    const failures: string[] = []
+    stationB.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+
+    // The control channel negotiates the session, so B answers the offer, but nothing B
+    // sends reaches A: no ack, no reply. B has to say what it was waiting for instead of
+    // closing after the idle window.
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    })
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.sessionId === SESSION_CONTROL) await stationA.sessionMgr.incoming(frame)
+    })
+
+    stationB.fileTransfer.setOnOffer(() => {})
+    void stationA.fileTransfer.sendFile('silent.bin', new Uint8Array([1, 2, 3]), 'W1WWW').catch(() => {})
+
+    // The failure here is the retry cap, so the wait has to cover the whole backoff
+    // schedule the watchdog runs through: 50 * (1+2+...+10) ms.
+    await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 8000 })
+    expect(failures[0]).toMatch(/no ACK for our answer block from W1VVV after 10 requests/)
+  }, 20000)
+
+  it('retransmits a block lost on the air once per backoff, not once per answer', async () => {
+    const stationA = makeLinkedStation('W1LLL')
+    const stationB = makeLinkedStation('W1MMM')
+    stationA.fileTransfer.setHandshakeTiming({ minTimeoutMs: 100, idleTimeoutMs: 600 })
+
+    const failures: string[] = []
+    stationA.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+
+    // The reference only re-sends its `outstanding` blocks when is_timeout() says the
+    // window's time has elapsed; an answer that acks nothing clears waiting_for_ack and
+    // zeros __attempts, it does not trigger a send. A wait that resolves on *any* frame
+    // instead turns that into a busy loop: the promise chain never yields to the timer
+    // queue, so the backoff never applies and the worker spins — seen as a process pinned
+    // at 100% CPU reporting nothing. The count below is what distinguishes the two: a
+    // spin loop sends hundreds of copies inside one idle window.
+    // B cannot ack block 0 because it never received it — the same shape as the field
+    // failure, where the peer reported a CRC-corrupt frame and answered with empty ACKs.
+    let dataPasses = 0
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+      if (frame.header.type === 4) {
+        dataPasses++
+        return
+      }
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    })
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationA.sessionMgr.getStation()) return
+      await stationA.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationA.fileTransfer.handleIncoming(frame)
+    })
+
+    stationB.fileTransfer.setOnOffer(() => {})
+    await stationA.fileTransfer.sendFile('lossy.bin', new Uint8Array([1, 2, 3]), 'W1MMM').catch((err) => {
+      failures.push(err instanceof Error ? err.message : String(err))
+    })
+
+    expect(dataPasses).toBeGreaterThan(1)
+    expect(dataPasses).toBeLessThanOrEqual(FILE_MAX_RETRIES + 2)
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toMatch(/without ever receiving the block/)
   }, 20000)
 })

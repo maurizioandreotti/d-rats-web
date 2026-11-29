@@ -12,6 +12,11 @@ export const FILE_MAX_RETRIES = 10
 // a short fixed timeout, causing spurious retries.
 export const FILE_MIN_TIMEOUT_MS = 4000
 export const FILE_OFFER_RESPONSE_TIMEOUT_MS = 20000
+// stateful.py has no handshake timeout of its own; its worker falls into the "deep
+// sleep" (IDLE_TIMEOUT = 90s) once nothing is outstanding and closes the session if
+// nothing wakes it. This is the same bound, so a receive-side stall ends with a
+// reported cause instead of a row that never moves.
+export const FILE_IDLE_TIMEOUT_MS = 90000
 
 // DDT2 header `type` values for a stateful (session id >= 2) data channel.
 const STATEFUL_TYPE_ACK = 1
@@ -37,10 +42,23 @@ export type FileTransferNoAckCallback = (
   // 'empty_ack' is recoverable by sending the block again.
   reason: 'empty_ack' | 'silent',
 ) => void
-// The two points of the send handshake a stalled transfer can be stuck at, in
-// order: the offer block not acknowledged, then the peer's answer not arriving.
-// Reporting only these two keeps the UI from presenting them as one state.
-export type FileTransferPhaseCallback = (sessionId: number, phase: 'offer-unacked' | 'awaiting-response') => void
+// What the transfer is actually sitting on, in order: the offer block not
+// acknowledged, then the peer's answer not arriving (send side), or the answer
+// sent and no data block coming back (receive side), then data. Reporting these
+// as they happen is what lets a 0% row be read as a link problem instead of a
+// stuck progress bar.
+export type FileTransferPhase =
+  | 'offer-unacked'
+  | 'awaiting-offer'
+  | 'awaiting-response'
+  | 'awaiting-block'
+  | 'transferring'
+  | 'complete'
+  | 'failed'
+export type FileTransferPhaseCallback = (sessionId: number, phase: FileTransferPhase) => void
+// The reason a transfer ended without moving, named from the engine's own view:
+// which side lost the packet, and what we were waiting for when it stopped.
+export type FileTransferFailureCallback = (sessionId: number, station: string, reason: string) => void
 
 // An ACK is a real answer even when it acks nothing (the reference logs
 // "Sending NAK for block %i" but never puts a NAK on the wire — the payload is
@@ -51,15 +69,31 @@ interface AckInbox {
   frameSeen: boolean
 }
 
+// An answer only counts as progress when it acknowledges what the wait is asking for.
+function covers(acked: Set<number>, wanted: number[]): boolean {
+  return wanted.length > 0 && wanted.every((s) => acked.has(s))
+}
+
+// The receive-side wait has to tell three outcomes apart, because they lead to
+// different actions: a data block (the transfer is moving), an ACK that does not
+// cover our answer (the peer saw the request but never got the block, so the block
+// goes out again), or silence (only the request is repeated, as send_blocks() does
+// while an ack is still outstanding).
+type ReceiveActivity = { kind: 'data' | 'ack' | 'nothing'; acked: Set<number> }
+
 // 'offer-unacked' is the sender waiting for the offer block itself to be
 // acknowledged; 'awaiting-response' is the sender after that ack, waiting for
-// the peer's "OK". They are different failures and must not look the same in
-// the UI: on a lossy link the first is far more common, and both show 0%.
+// the peer's "OK"; 'awaiting-block' is the receiver after it has answered, waiting
+// for the first data block. They are different failures and must not look the same
+// in the UI: on a lossy link the first is far more common, and all of them show 0%.
 type TransferPhase =
   | 'offer-unacked'
   | 'awaiting-offer'
+  // Only the manual-accept path can sit here; the auto-accept path goes straight to
+  // 'awaiting-block', so this phase is never reported to the UI.
   | 'awaiting-accept'
   | 'awaiting-response'
+  | 'awaiting-block'
   | 'transferring'
   | 'complete'
   | 'failed'
@@ -98,6 +132,11 @@ export class FileTransferEngine {
   private onDrop: FileTransferDropCallback | null = null
   private onNoAck: FileTransferNoAckCallback | null = null
   private onPhase: FileTransferPhaseCallback | null = null
+  private onFailure: FileTransferFailureCallback | null = null
+  // Configurable timing (for testing) — the default is a real half-duplex link's
+  // schedule, which no unit test can wait out.
+  private minTimeoutMs = FILE_MIN_TIMEOUT_MS
+  private idleTimeoutMs = FILE_IDLE_TIMEOUT_MS
   // Acks/replies can arrive before the code that's about to wait for them
   // gets a chance to register a waiter (the peer may process and respond to
   // a request within the same synchronous callback chain that sent it). Both
@@ -105,9 +144,14 @@ export class FileTransferEngine {
   // arriving ack/reply is recorded immediately, and waitFor*() drains
   // whatever's already there before falling back to actually waiting.
   private pendingAcked = new Map<number, AckInbox>()
-  private ackWaiters = new Map<number, (result: AckInbox) => void>()
+  private ackWaiters = new Map<number, (result: AckInbox, forced: boolean) => void>()
   private pendingReplies = new Map<number, Uint8Array>()
   private dataWaiters = new Map<number, () => void>()
+  // Receive-side view of the same race: what the peer did during a wait (a data
+  // block, an ack, or nothing) can arrive before the watchdog registers it, so the
+  // answer has to be recorded before anyone can consume it.
+  private pendingActivity = new Map<number, ReceiveActivity>()
+  private activityWaiters = new Map<number, (activity: ReceiveActivity, forced: boolean) => void>()
 
   constructor(sessionManager: SessionManager) {
     this.sessionManager = sessionManager
@@ -160,11 +204,64 @@ export class FileTransferEngine {
     this.onNoAck = cb
   }
 
-  // Reports the two send-handshake states separately, so a transfer that sits at
-  // 0% can be told apart from one that is waiting for the peer's answer: the
-  // first is a block lost on the air, the second is an answer that never arrives.
+  // Reports every phase the transfer actually sits in, so the UI row cannot show a
+  // state the engine is not in — which is how a 0% transfer looked like a stalled
+  // progress bar even when the engine was waiting for the peer's first data block.
   setOnPhase(cb: FileTransferPhaseCallback): void {
     this.onPhase = cb
+  }
+
+  // Reports why a transfer stopped moving, in words a field test can act on.
+  setOnFailure(cb: FileTransferFailureCallback): void {
+    this.onFailure = cb
+  }
+
+  // Same shape as SessionManager.setRetryTiming: the retry schedule is a real
+  // link's timing (seconds to minutes), so a test that wants to see a stalled
+  // transfer actually report its cause has to be able to shorten it.
+  setHandshakeTiming(opts: { minTimeoutMs?: number; idleTimeoutMs?: number }): void {
+    if (opts.minTimeoutMs !== undefined) this.minTimeoutMs = opts.minTimeoutMs
+    if (opts.idleTimeoutMs !== undefined) this.idleTimeoutMs = opts.idleTimeoutMs
+  }
+
+  // Every phase change goes through here, so the row in the UI can only ever show the
+  // phase the engine is in. The row used to be set once at session establishment and
+  // never moved, which is why a receive-side stall looked like a stuck progress bar.
+  private setPhase(state: TransferState, phase: TransferPhase): void {
+    if (state.phase === phase) return
+    state.phase = phase
+    // 'awaiting-accept' is internal: the engine answers every offer by itself, so a UI
+    // state for it would last microseconds.
+    if (phase !== 'awaiting-accept') this.onPhase?.(state.sessionId, phase)
+  }
+
+  // A stall has to name its cause — which side lost the packet and what we were
+  // waiting for when it stopped. Only the receive side needs this as a callback,
+  // because its wait runs detached from any caller that could catch an error; the send
+  // side still throws to the caller that created the row.
+  private failTransfer(state: TransferState, reason: string): void {
+    this.setPhase(state, 'failed')
+    this.onFailure?.(state.sessionId, state.destStation, reason)
+  }
+
+  // Records what the peer did while the receive-side watchdog is waiting, before anyone
+  // can consume it: an arriving block or ack may land in the same callback chain that
+  // sent the request, so a wait that registered afterwards would miss it.
+  private recordActivity(sessionId: number, activity: ReceiveActivity): void {
+    // Activities seen during one wait accumulate: several empty acks during a single
+    // backoff are the same fact (the peer is answering), and the watchdog must see the
+    // union, not only the last one.
+    const stored = this.pendingActivity.get(sessionId)
+    if (stored && activity.kind !== 'data' && stored.kind !== 'data') {
+      for (const s of activity.acked) stored.acked.add(s)
+      activity = stored
+    }
+    this.pendingActivity.set(sessionId, activity)
+
+    // The waiter decides whether this activity is progress; an ack for nothing is an
+    // answer, not progress, so it stays pending and the wait runs out its own timeout.
+    const waiter = this.activityWaiters.get(sessionId)
+    if (waiter) waiter(activity, false)
   }
 
   async handleIncoming(frame: DDT2Frame): Promise<void> {
@@ -196,7 +293,7 @@ export class FileTransferEngine {
         state.totalSize = view.getUint32(0, true)
         state.filename = new TextDecoder().decode(frame.data.slice(4))
         state.expectedSeq = (seq + 1) % 256
-        state.phase = 'awaiting-accept'
+        this.setPhase(state, 'awaiting-accept')
         this.onOffer?.(state.filename, state.totalSize, sessionId, state.destStation)
         // Matches the reference protocol exactly: file.py's recv_file() acks
         // "OK" unconditionally for any offer on a newly negotiated session —
@@ -208,11 +305,14 @@ export class FileTransferEngine {
         return
       }
 
-      // The peer's "OK"/"RESUME" answer travels as a data block. It can arrive
-      // while we are still waiting for the offer block to be acknowledged, so
-      // both phases must record it — otherwise a fast peer's answer would be
-      // dropped and the transfer would time out even though it was answered.
-      if (state.phase === 'awaiting-response' || state.phase === 'offer-unacked') {
+      // The peer's "OK"/"RESUME" answer is only a reply for the side that made the
+      // offer. For the receiver every data block is file data, including the first
+      // one, which is what ends the "waiting for first block" state — treating it as
+      // a reply here would drop the block and the transfer would never complete.
+      if (
+        state.direction === 'send' &&
+        (state.phase === 'awaiting-response' || state.phase === 'offer-unacked')
+      ) {
         this.pendingReplies.set(sessionId, new Uint8Array(frame.data))
         const waiter = this.dataWaiters.get(sessionId)
         if (waiter) {
@@ -222,7 +322,13 @@ export class FileTransferEngine {
         return
       }
 
-      if (state.phase !== 'transferring') return
+      if (state.phase !== 'transferring' && state.phase !== 'awaiting-block') return
+
+      // Any block past the offer proves the peer is actually sending, which is what the
+      // handshake's wait acts on. It has to be recorded here, before the offer branch
+      // can be mistaken for a first data block by a watchdog that is already waiting.
+      if (state.direction === 'receive') this.recordActivity(sessionId, { kind: 'data', acked: new Set<number>() })
+
       await this.deliverInOrder(state, seq, new Uint8Array(frame.data))
       return
     }
@@ -236,11 +342,13 @@ export class FileTransferEngine {
       inbox.frameSeen = true
       for (const s of frame.data) inbox.seqs.add(s)
 
+      // An answer that acks nothing is still an answer: it says the peer saw the
+      // request, which is the fact the receive-side watchdog acts on. It is not
+      // progress, so it does not resolve the wait by itself.
+      if (state.direction === 'receive') this.recordActivity(sessionId, { kind: 'ack', acked: inbox.seqs })
+
       const ackWaiter = this.ackWaiters.get(sessionId)
-      if (ackWaiter) {
-        this.ackWaiters.delete(sessionId)
-        ackWaiter(inbox)
-      }
+      if (ackWaiter) ackWaiter(inbox, false)
       return
     }
 
@@ -268,6 +376,11 @@ export class FileTransferEngine {
   }
 
   private async deliverInOrder(state: TransferState, seq: number, data: Uint8Array): Promise<void> {
+    // The first block that arrives after our answer ends the "waiting for first block"
+    // state — the same moment the reference's status line changes from
+    // "Waiting for first block" to "Receiving".
+    if (state.phase === 'awaiting-block') this.setPhase(state, 'transferring')
+
     if (seq !== state.expectedSeq) {
       state.outOfOrder.set(seq, data)
     } else {
@@ -301,9 +414,9 @@ export class FileTransferEngine {
 
       try {
         state.decodedData = await inflate(compressed)
-        state.phase = 'complete'
+        this.setPhase(state, 'complete')
       } catch (err) {
-        state.phase = 'failed'
+        this.failTransfer(state, `received data did not inflate: ${err instanceof Error ? err.message : String(err)}`)
         console.error(`[FileTransfer] Failed to inflate received data for "${state.filename}":`, err)
       }
       void this.sessionManager.endSession(state.sessionId)
@@ -366,24 +479,59 @@ export class FileTransferEngine {
   // moment the peer answers. Waiting the full timeout made a healthy link look
   // stalled — an answer that arrived in one second still caused a REQACK retry
   // four seconds later, and the two look the same in a log.
-  private waitForAck(sessionId: number, timeoutMs: number): Promise<AckInbox> {
-    const already = this.pendingAcked.get(sessionId)
-    if (already) {
+  // Resolves only when something we are actually waiting for is acknowledged, or the
+  // timeout expires. A frame that acks nothing is an answer, not progress, and must not
+  // wake the wait: `recv_blocks()` clears `waiting_for_ack` and zeros `__attempts`, then
+  // `send_blocks()` acts only when `is_timeout()` says the window's time has elapsed.
+  // Resolving on any frame instead lets a peer that keeps answering with empty ACKs drive
+  // an endless retransmission loop — the promise chain never yields to the timer queue,
+  // so the backoff never applies and the worker spins (seen as a process pinned at 100%
+  // CPU with nothing reported). The timeout path still carries `frameSeen`, so an empty
+  // ack can be reported as `empty_ack` rather than silence.
+  private waitForAck(state: TransferState, wanted: number[], timeoutMs: number): Promise<AckInbox> {
+    const sessionId = state.sessionId
+    const inbox = this.pendingAcked.get(sessionId)
+    if (inbox && covers(inbox.seqs, wanted)) {
       this.pendingAcked.delete(sessionId)
+      return Promise.resolve(inbox)
+    }
+
+    return new Promise((resolve) => {
+      const settle = (result: AckInbox): void => {
+        this.ackWaiters.delete(sessionId)
+        clearTimeout(timer)
+        resolve(result)
+      }
+      const timer = setTimeout(() => settle(this.pendingAcked.get(sessionId) ?? { seqs: new Set(), frameSeen: false }), timeoutMs)
+
+      this.ackWaiters.set(sessionId, (result, forced) => {
+        if (!forced && !covers(result.seqs, wanted)) return
+        settle(result)
+      })
+    })
+  }
+
+  // Same rule on the receive side: data, or an ack that covers our answer, is progress;
+  // an ack for nothing is an answer that has to wait out its own timeout.
+  private waitForActivity(sessionId: number, wantedSeq: number, timeoutMs: number): Promise<ReceiveActivity> {
+    const already = this.pendingActivity.get(sessionId)
+    if (already && (already.kind === 'data' || already.acked.has(wantedSeq))) {
+      this.pendingActivity.delete(sessionId)
       return Promise.resolve(already)
     }
 
     return new Promise((resolve) => {
-      this.ackWaiters.set(sessionId, (result) => {
-        this.pendingAcked.delete(sessionId)
-        resolve(result)
+      const settle = (activity: ReceiveActivity): void => {
+        this.activityWaiters.delete(sessionId)
+        clearTimeout(timer)
+        resolve(activity)
+      }
+      const timer = setTimeout(() => settle(this.pendingActivity.get(sessionId) ?? { kind: 'nothing', acked: new Set<number>() }), timeoutMs)
+
+      this.activityWaiters.set(sessionId, (activity, forced) => {
+        if (!forced && activity.kind !== 'data' && !activity.acked.has(wantedSeq)) return
+        settle(activity)
       })
-      setTimeout(() => {
-        if (this.ackWaiters.has(sessionId)) {
-          this.ackWaiters.delete(sessionId)
-          resolve({ seqs: new Set(), frameSeen: false })
-        }
-      }, timeoutMs)
     })
   }
 
@@ -395,17 +543,18 @@ export class FileTransferEngine {
     }
 
     return new Promise((resolve) => {
+      const settle = (reply: Uint8Array | null): void => {
+        this.dataWaiters.delete(sessionId)
+        clearTimeout(timer)
+        resolve(reply)
+      }
+      const timer = setTimeout(() => settle(null), timeoutMs)
+
       this.dataWaiters.set(sessionId, () => {
         const reply = this.pendingReplies.get(sessionId) ?? null
         this.pendingReplies.delete(sessionId)
-        resolve(reply)
+        settle(reply)
       })
-      setTimeout(() => {
-        if (this.dataWaiters.has(sessionId)) {
-          this.dataWaiters.delete(sessionId)
-          resolve(null)
-        }
-      }, timeoutMs)
     })
   }
 
@@ -447,12 +596,18 @@ export class FileTransferEngine {
 
       // `attempt` counts consecutive unanswered requests and drives the backoff;
       // a reply — even one that acks nothing — resets it, as the reference does.
-      // `resends` bounds the loop so a link that answers but never receives a
-      // block ends with an error instead of retransmitting the same block forever.
+      // The reference puts no cap on retransmission while the peer keeps answering: its
+      // worker re-sends the `outstanding` blocks on every pass, which is what recovers a
+      // block lost on the air, and the only bound is IDLE_TIMEOUT. `resends` counts those
+      // passes for reporting; `deadline` is the same bound, so a link that answers every
+      // request but never receives a block ends with a named cause instead of retransmitting
+      // the same block forever.
       let attempt = 0
       let resends = 0
       let reported = false
       let waitingForAck = false
+      let sentOnce = false
+      const deadline = Date.now() + this.idleTimeoutMs
 
       for (;;) {
         if (this.isCancelled(state)) {
@@ -462,10 +617,20 @@ export class FileTransferEngine {
         const pending = window.filter((b) => !acked.has(b.seq))
         if (pending.length === 0) break
 
-        if (attempt >= FILE_MAX_RETRIES || resends > FILE_MAX_RETRIES) {
+        if (attempt >= FILE_MAX_RETRIES) {
           throw new Error(
             `File transfer to ${state.destStation} failed: no ACK for block(s) ` +
               `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts`,
+          )
+        }
+        if (Date.now() > deadline) {
+          const cause = resends > 0
+            ? `the peer answered ${resends} time(s) without ever receiving the block`
+            : 'the peer stopped answering'
+          throw new Error(
+            `File transfer to ${state.destStation} failed: no progress on block(s) ` +
+              `[${pending.map((b) => b.seq).join(', ')}] for ` +
+              `${Math.round(this.idleTimeoutMs / 1000)}s (${cause})`,
           )
         }
 
@@ -475,28 +640,34 @@ export class FileTransferEngine {
           for (const block of pending) {
             await this.sendDataBlock(state, block.seq, block.data)
           }
-          if (attempt > 0) resends++
+          if (sentOnce) resends++
+          sentOnce = true
           await this.sendReqAck(state, pending.map((b) => b.seq))
         }
 
-        const result = await this.waitForAck(state.sessionId, FILE_MIN_TIMEOUT_MS * (attempt + 1))
+        const wanted = pending.map((b) => b.seq)
+        const result = await this.waitForAck(
+          state,
+          wanted,
+          Math.max(1, Math.min(deadline - Date.now(), this.minTimeoutMs * (attempt + 1))),
+        )
         if (result.seqs.size === 0 && !reported) {
           reported = true
-          this.onNoAck?.(
-            state.sessionId,
-            state.destStation,
-            pending.map((b) => b.seq),
-            result.frameSeen ? 'empty_ack' : 'silent',
-          )
+          this.onNoAck?.(state.sessionId, state.destStation, wanted, result.frameSeen ? 'empty_ack' : 'silent')
         }
         for (const s of result.seqs) acked.add(s)
 
+        // stateful.py's accounting: recv_blocks() clears waiting_for_ack and zeros
+        // __attempts on any ACK frame, and send_blocks() acts again only once
+        // is_timeout() elapses. So an answer that acks nothing is not progress: the
+        // block goes out on the next pass, which the paced wait above has already
+        // produced. Silence keeps the counter growing, which is the backoff.
         if (result.frameSeen) {
           waitingForAck = false
           attempt = 0
         } else {
+          attempt += 1
           waitingForAck = true
-          attempt++
         }
       }
 
@@ -510,11 +681,15 @@ export class FileTransferEngine {
     filename: string,
     data: Uint8Array,
     dest: string,
-    onSessionId?: (sessionId: number, compressedSize: number) => void,
+    onSessionId?: (sessionId: number, compressedSize?: number) => void,
   ): Promise<number> {
     const sessionId = await this.sessionManager.startSession(SESSION_TYPE_FILEXFER, dest, filename)
     console.log('[sendFile] session established', { sessionId, dest, filename })
-    onSessionId?.(sessionId, 0)
+    // The first call only hands the caller the session id, so its row stops being
+    // "session not established yet". No size is known at this point — passing 0 made
+    // the row briefly show a total of 0 bytes, which a progress bar renders as an
+    // indeterminate bar, and the real size arrives one await later.
+    onSessionId?.(sessionId)
 
     const compressed = await deflate(data)
     onSessionId?.(sessionId, compressed.byteLength)
@@ -538,6 +713,10 @@ export class FileTransferEngine {
       receivedBytes: 0,
     }
     this.activeTransfers.set(sessionId, state)
+    // Reported explicitly rather than through setPhase: the state is constructed in this
+    // phase, so setPhase would see no change. The caller's row is created before this
+    // point (it exists to show "session not established yet"), so it has to be moved to
+    // the real phase as soon as the engine is actually sitting in it.
     this.onPhase?.(sessionId, 'offer-unacked')
 
     const filenameBytes = new TextEncoder().encode(filename)
@@ -549,15 +728,19 @@ export class FileTransferEngine {
     await this.sendReliable(state, [offer])
     // Reaching here means the peer acknowledged the offer block, so anything
     // still missing is its answer, not the offer. Before this point the two must
-    // not be reported as the same state.
-    state.phase = 'awaiting-response'
-    this.onPhase?.(sessionId, 'awaiting-response')
+    // not be reported as the same state. Going through setPhase keeps the UI row
+    // and the engine on the same phase — the row used to be written once at session
+    // establishment and never moved afterwards.
+    this.setPhase(state, 'awaiting-response')
     console.log('[sendFile] offer acked, waiting for response')
 
     const response = await this.waitForData(sessionId, FILE_OFFER_RESPONSE_TIMEOUT_MS)
     if (!response) {
       const cancelled = this.isCancelled(state)
-      state.phase = 'failed'
+      // The send side reports the cause to its caller as an error, not through
+      // onFailure: the row was created by that caller and it is the one that can
+      // name the file. Only the receive side's wait runs detached from any caller.
+      this.setPhase(state, 'failed')
       this.activeTransfers.delete(sessionId)
       console.log('[sendFile] offer timeout/cancelled', { cancelled, sessionId })
       throw new Error(
@@ -573,11 +756,11 @@ export class FileTransferEngine {
     if (text.startsWith('RESUME:')) {
       offset = parseInt(text.slice(7), 10) || 0
     } else if (text !== 'OK') {
-      state.phase = 'failed'
+      this.setPhase(state, 'failed')
       this.activeTransfers.delete(sessionId)
       throw new Error(`File transfer to ${dest} failed: unexpected response "${text}"`)
     }
-    state.phase = 'transferring'
+    this.setPhase(state, 'transferring')
 
     const remaining = compressed.slice(offset)
     const chunks: Uint8Array[] = []
@@ -590,7 +773,7 @@ export class FileTransferEngine {
       this.onProgress?.(filename, Math.min(offset + sentBytes, compressed.byteLength), compressed.byteLength, sessionId)
     })
 
-    state.phase = 'complete'
+    this.setPhase(state, 'complete')
     console.log('[sendFile] data transfer complete', { sessionId })
     this.onProgress?.(filename, compressed.byteLength, compressed.byteLength, sessionId)
     await this.sessionManager.endSession(sessionId)
@@ -608,8 +791,107 @@ export class FileTransferEngine {
     // auto-acks every offer immediately without user interaction.
     if (!state || (state.phase !== 'awaiting-offer' && state.phase !== 'awaiting-accept')) return
 
-    state.phase = 'transferring'
-    await this.sendReliable(state, [new TextEncoder().encode('OK')])
+    const answer = new TextEncoder().encode('OK')
+    // The reference numbers the receiver's answer as block 0 — the same number its own
+    // offer block would have had, because each side counts its own blocks from 0. It has
+    // to be captured before nextSeq() advances the counter, or the answer would go out as
+    // block 1 and the peer's ack for block 0 could never match it.
+    const answerSeq = state.oseq
+    state.oseq = (state.oseq + 1) % 256
+
+    await this.sendDataBlock(state, answerSeq, answer)
+    // The reference sends the answer with `timeout=0` — `ackd_event.wait(0)` returns
+    // immediately, which is why D-RATS logs "No ACK received (probably canceled)" and
+    // leaves all the retrying to its worker thread. Asking for the ack here is our
+    // addition; a real peer answers it from its received list, so it is wire-safe.
+    await this.sendReqAck(state, [answerSeq])
+    if (this.isCancelled(state)) return
+
+    this.setPhase(state, 'awaiting-block')
+    // Detached on purpose: handleIncoming is awaited by the routing chain, so blocking
+    // here on the peer's first data block would stop the very frame we are waiting for
+    // from ever being processed. This is the faithful port of the reference's worker
+    // thread, and it is what a field test sees as the transfer moving.
+    void this.awaitFirstBlock(state, answerSeq, answer)
+  }
+
+  // The receive-side half of the retry schedule. Three outcomes lead to three different
+  // actions, so the wait has to tell them apart:
+  //   - a data block: the transfer is moving, nothing left to do here;
+  //   - an ACK that does not cover our answer: the peer saw the request but never
+  //     received the answer, so the answer goes out again (send_blocks() re-sends data
+  //     only once an ACK frame has actually arrived);
+  //   - silence: only the request is repeated, as send_blocks() does while an ack is
+  //     still outstanding.
+  // Once the peer has acknowledged the answer there is nothing left to resend, so the only
+  // protection is the idle window: a peer can hold our answer and still never put a block
+  // on the air. Without a deadline the transfer just closes with no cause — which is what
+  // a field test sees as a row stuck at 0% and cannot explain.
+  private async awaitFirstBlock(state: TransferState, answerSeq: number, answer: Uint8Array): Promise<void> {
+    const deadline = Date.now() + this.idleTimeoutMs
+    const idleReason = (cause: string) =>
+      `no data block from ${state.destStation} within ${Math.round(this.idleTimeoutMs / 1000)}s of our answer (${cause})`
+    const stop = (reason: string) => {
+      this.failTransfer(state, reason)
+      void this.sessionManager.endSession(state.sessionId)
+    }
+
+    // Mirrors the worker thread: one pass = one send, then a paced wait. `waitingForAck`
+    // is stateful.py's flag of the same name — while it is set a pass only re-requests the
+    // ack, and any ACK frame (even one that acks nothing) clears it, so the answer block
+    // goes out again on the next pass. `attempt` is `__attempts`, which any reply zeroes
+    // and silence grows, producing the 4s/8s/12s schedule.
+    let attempt = 0
+    let waitingForAck = true
+
+    while (!this.isCancelled(state) && state.phase === 'awaiting-block') {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        stop(idleReason('the peer stopped answering'))
+        return
+      }
+      if (attempt >= FILE_MAX_RETRIES) {
+        stop(`no ACK for our answer block from ${state.destStation} after ${FILE_MAX_RETRIES} requests`)
+        return
+      }
+
+      if (waitingForAck) {
+        await this.sendReqAck(state, [answerSeq])
+      } else {
+        await this.sendDataBlock(state, answerSeq, answer)
+      }
+
+      const activity = await this.waitForActivity(
+        state.sessionId,
+        answerSeq,
+        Math.min(remaining, this.minTimeoutMs * (attempt + 1)),
+      )
+      if (this.isCancelled(state) || state.phase !== 'awaiting-block') return
+      // A data block means the transfer is moving; deliverInOrder owns the phase from here.
+      if (activity.kind === 'data') return
+
+      if (activity.acked.has(answerSeq)) {
+        // Nothing is outstanding any more, so the reference's worker would simply sit on
+        // its idle timeout here. Re-requesting on every reply would turn this into a spin
+        // loop against a peer that answers each request immediately, so the only thing
+        // left is one long wait for the first block.
+        const settled = await this.waitForActivity(state.sessionId, answerSeq, deadline - Date.now())
+        if (this.isCancelled(state) || state.phase !== 'awaiting-block') return
+        if (settled.kind === 'data') return
+        stop(idleReason('the answer was acked'))
+        return
+      }
+
+      if (activity.kind === 'ack') {
+        // The peer saw the request but never got the block — recv_blocks() clears
+        // waiting_for_ack and zeroes __attempts on any ACK, so the block is re-sent.
+        attempt = 0
+        waitingForAck = false
+      } else {
+        attempt += 1
+        waitingForAck = true
+      }
+    }
   }
 
   // Cancels an in-progress transfer, either direction — e.g. a user-clicked
@@ -628,12 +910,17 @@ export class FileTransferEngine {
     const ackWaiter = this.ackWaiters.get(sessionId)
     if (ackWaiter) {
       this.ackWaiters.delete(sessionId)
-      ackWaiter({ seqs: new Set(), frameSeen: false })
+      ackWaiter({ seqs: new Set(), frameSeen: false }, true)
     }
     const dataWaiter = this.dataWaiters.get(sessionId)
     if (dataWaiter) {
       this.dataWaiters.delete(sessionId)
       dataWaiter()
+    }
+    const activityWaiter = this.activityWaiters.get(sessionId)
+    if (activityWaiter) {
+      this.activityWaiters.delete(sessionId)
+      activityWaiter({ kind: 'nothing', acked: new Set<number>() }, true)
     }
 
     void this.sessionManager.endSession(sessionId)

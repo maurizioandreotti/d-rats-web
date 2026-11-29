@@ -1,7 +1,15 @@
 import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
 import { FileTransferEngine } from './file'
-import { RPCEngine, encodeDict, decodeDict, formatFileListInfo } from './rpc'
+import {
+  RPCEngine,
+  encodeDict,
+  decodeDict,
+  formatFileListInfo,
+  RPC_TYPE_REQUEST,
+  RPC_TYPE_ACK,
+  JOB_FILE_LIST,
+} from './rpc'
 import { SESSION_CONTROL, SESSION_RPC } from './ddt2'
 import type { DDT2Frame } from '../types'
 
@@ -278,4 +286,111 @@ describe('RPC file list + pull end-to-end', () => {
     const result = await stationA.rpc.deleteFile('W2NNN', 'keep.me', 'wrong')
     expect(result).toEqual({ ok: false, message: 'Incorrect password' })
   }, 10000)
+})
+
+describe('RPC over a shared (point-to-multipoint) channel', () => {
+  // In a real D-STAR link every heard station hears every frame. The two guards
+  // that make a per-station file list correct are: (a) only accept a reply that
+  // comes from the station we actually asked, and (b) only serve a request that
+  // was addressed to us. Without (a), a bystander answering an overheard request
+  // with its own files (same seq) would be accepted; without (b), a bystander
+  // would answer anyone's overheard request.
+  it('accepts only the reply from the requested station, ignoring an overheard bystander reply with the same seq', async () => {
+    const a = makeLinkedStation('W2ASK')   // the requester
+    const b = makeLinkedStation('W2GOAL')  // the requested station
+
+    b.rpc.setFileProvider(
+      makeFileProvider([{ name: 'goal.txt', info: '4 B (2024-01-01 00:00:00)', data: new Uint8Array([1, 2, 3, 4]) }]),
+    )
+
+    const captured: { request: DDT2Frame | null; goalReply: DDT2Frame | null } = { request: null, goalReply: null }
+    a.sessionMgr.setOutgoingCallback(async (frame) => {
+      if (frame.header.sessionId !== SESSION_RPC) return
+      captured.request = { ...frame, header: { ...frame.header }, data: frame.data.slice() }
+    })
+    b.sessionMgr.setOutgoingCallback(async (frame) => {
+      if (frame.header.sessionId !== SESSION_RPC) return
+      captured.goalReply = { ...frame, header: { ...frame.header }, data: frame.data.slice() }
+    })
+
+    // A asks for B's list. On a shared link that request is overheard by bystanders.
+    // This test replays the radio ordering at A: the bystander's reply arrives
+    // before the real target's reply.
+    const listPromise = a.rpc.listFiles('W2GOAL')
+    await vi.waitFor(() => captured.request !== null, { timeout: 2000 })
+
+    // B (the requested station) serves the request and replies.
+    await b.rpc.handleIncoming(captured.request!)
+    await vi.waitFor(() => captured.goalReply !== null, { timeout: 2000 })
+
+    // A bystander overhears the same request and, without a destStation guard,
+    // would answer with ITS files on the SAME seq. Craft exactly that stray
+    // reply (source = W2STRAY, same seq, same destination).
+    const strayData = new TextEncoder().encode(
+      encodeDict({ 'stray.log': '9 B (2024-01-01 00:00:00)' }),
+    )
+    const strayReply: DDT2Frame = {
+      header: {
+        magic: 0x22,
+        seq: captured.request!.header.seq,
+        sessionId: SESSION_RPC,
+        type: RPC_TYPE_ACK,
+        checksum: 0,
+        length: strayData.length,
+        sourceStation: 'W2STRAY',
+        destStation: 'W2ASK',
+      },
+      data: strayData,
+    }
+
+    // A hears the stray reply FIRST, then the target's reply, as the radio would.
+    await a.rpc.handleIncoming(strayReply)
+    await a.rpc.handleIncoming(captured.goalReply!)
+
+    const files = await listPromise
+    expect(files.map((f) => f.name)).toEqual(['goal.txt'])
+    // The bystander's (W2STRAY) file must never leak into the result.
+    expect(files.some((f) => f.name === 'stray.log')).toBe(false)
+  })
+
+  it('does not answer a request that was overheard but addressed to another station', async () => {
+    const c = makeLinkedStation('W2STRAY') // the overheard bystander
+
+    // C has files it would happily serve — the whole point is that it must not
+    // serve a request that was not addressed to it.
+    c.rpc.setFileProvider(
+      makeFileProvider([{ name: 'stray.log', info: '9 B (2024-01-01 00:00:00)', data: new Uint8Array(9) }]),
+    )
+
+    let strayReplySent = false
+    c.sessionMgr.setOutgoingCallback(async (frame) => {
+      // C answering means it sent an RPC ack back to the requester.
+      if (frame.header.sessionId === SESSION_RPC && frame.header.type === RPC_TYPE_ACK) {
+        strayReplySent = true
+      }
+    })
+
+    // Build, by hand, the frame the requester would send to ask W2GOAL for its
+    // file list. This is exactly what C overhears on the shared link:
+    // source = the requester, dest = W2GOAL (NOT C), type = RPC request.
+    const requestData = new TextEncoder().encode(`${JOB_FILE_LIST}\x1d${encodeDict({})}`)
+    const requestFrame: DDT2Frame = {
+      header: {
+        magic: 0x22,
+        seq: 7,
+        sessionId: SESSION_RPC,
+        type: RPC_TYPE_REQUEST,
+        checksum: 0,
+        length: requestData.length,
+        sourceStation: 'W2ASK',
+        destStation: 'W2GOAL',
+      },
+      data: requestData,
+    }
+
+    // Feed the overheard request to C. C must ignore it (it was not for C).
+    await c.rpc.handleIncoming(requestFrame)
+
+    expect(strayReplySent).toBe(false)
+  })
 })

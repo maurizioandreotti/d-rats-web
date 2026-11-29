@@ -2,6 +2,7 @@ import type { DDT2Frame, RemoteFileEntry } from '../types'
 import { SESSION_RPC } from './ddt2'
 import { SessionManager } from './session-mgr'
 import type { FileTransferEngine } from './file'
+import { useEventStore } from '../store/event-store'
 
 // Wire format for the RPC session (DDT2 session id 2, fixed slot — never
 // negotiated over the control channel). Single request/ack per call, no
@@ -19,6 +20,13 @@ export const JOB_PULL_FILE = 'RPCPullFileJob'
 export const JOB_DELETE_FILE = 'RPCDeleteFileJob'
 
 const RPC_TIMEOUT_MS = 30000
+
+// D-STAR callsigns are fixed-case (uppercase); trim + case-insensitive is the
+// safest equality so a reply from the station we asked for still matches even
+// if one side normalized the name slightly differently.
+function sameCallsign(a: string, b: string): boolean {
+  return a.trim().toUpperCase() === b.trim().toUpperCase()
+}
 
 // Serves the responder side of file-list/pull/delete requests, backed by
 // the real folder the user picked for the Local pane (local-files.ts) —
@@ -75,6 +83,11 @@ interface PendingCall {
   resolve: (result: Record<string, string>) => void
   reject: (err: Error) => void
   timeout: ReturnType<typeof setTimeout>
+  // The station the request was actually addressed to. The response is only
+  // valid if it came from exactly this station — on a point-to-multipoint
+  // D-STAR link any heard station can (and will, without a guard) answer a
+  // request it overhears, which would otherwise be accepted and mis-attributed.
+  dest: string
 }
 
 // Fired synchronously, right before a pull-triggered send starts, so the UI
@@ -170,6 +183,18 @@ export class RPCEngine {
     if (type === RPC_TYPE_ACK) {
       const pending = this.pendingCalls.get(seq)
       if (!pending) return
+      // Only accept a reply from the station we actually asked. Without this
+      // guard, in a point-to-multipoint D-STAR environment any heard station
+      // that serves an overheard request would answer our call (same seq) and
+      // be accepted — exactly the "same file list for every station" fault.
+      if (!sameCallsign(sourceStation, pending.dest)) {
+        useEventStore.getState().addEvent({
+          time: Date.now(),
+          text: `[RPC] Ignoring reply seq=${seq} from ${sourceStation} — was asking ${pending.dest}`,
+          type: 'frame',
+        })
+        return
+      }
       this.pendingCalls.delete(seq)
       clearTimeout(pending.timeout)
       pending.resolve(decodeDict(text))
@@ -177,6 +202,17 @@ export class RPCEngine {
     }
 
     if (type === RPC_TYPE_REQUEST) {
+      // Only answer requests that were addressed to us. A request that went
+      // to another station is being overheard on a shared channel and must not
+      // be served (or its reply would be accepted by the real requester).
+      if (!sameCallsign(frame.header.destStation, this.sessionManager.getStation())) {
+        useEventStore.getState().addEvent({
+          time: Date.now(),
+          text: `[RPC] Ignoring overheard request seq=${seq} from ${sourceStation} → ${frame.header.destStation} (not addressed to ${this.sessionManager.getStation()})`,
+          type: 'frame',
+        })
+        return
+      }
       const groupIdx = text.indexOf(GROUP_SEPARATOR)
       if (groupIdx === -1) return
 
@@ -289,7 +325,7 @@ export class RPCEngine {
         reject(new Error(`RPC ${jobType} to ${dest} timed out`))
       }, RPC_TIMEOUT_MS)
 
-      this.pendingCalls.set(ident, { resolve, reject, timeout })
+      this.pendingCalls.set(ident, { resolve, reject, timeout, dest })
       void this.sendRaw(dest, RPC_TYPE_REQUEST, ident, payload, portName)
     })
   }

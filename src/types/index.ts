@@ -75,11 +75,19 @@ export interface FileTransferItem {
     | 'offer'
     | 'offer-unacked'
     | 'awaiting-response'
+    // The engine's own phase names are mirrored here, so the row can never claim a
+    // state the engine is not in. 'awaiting-block' is the receive side after it has
+    // answered: the answer is on the air, and nothing has come back.
+    | 'awaiting-block'
     | 'transferring'
     | 'complete'
     | 'error'
   station: string
   timestamp: number
+  // Set when a completed download was written to disk on its own. The row has to be able
+  // to say where the bytes went, because "100%" on a download that still needs a click is
+  // not a finished download.
+  savedTo?: string
 }
 
 export interface RemoteFileEntry {

@@ -101,11 +101,20 @@ export async function readFolderFile(handle: FileSystemDirectoryHandle, name: st
   }
 }
 
+// A file name here comes from a peer's offer block, not from the user, so it is not
+// trusted input: a checksum-mismatched frame can produce one with a slash or a lone dot,
+// and the File System Access API rejects those names outright. Rejecting here gives the
+// caller one place to report the same rule, instead of a raw API error at the write.
+export function isWritableName(name: string): boolean {
+  return name.length > 0 && !name.includes('/') && !name.includes('\\') && name !== '.' && name !== '..'
+}
+
 export async function writeFolderFile(
   handle: FileSystemDirectoryHandle,
   name: string,
   data: Uint8Array,
 ): Promise<void> {
+  if (!isWritableName(name)) throw new Error(`"${name}" is not a usable file name`)
   const fileHandle = await handle.getFileHandle(name, { create: true })
   const writable = await fileHandle.createWritable()
   await writable.write(new Blob([data as BlobPart]))

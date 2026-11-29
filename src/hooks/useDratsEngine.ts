@@ -205,8 +205,87 @@ export function useDratsEngine() {
       })
     })
     fileTransfer.setOnPhase((sessionId, phase) => {
-      const existing = useFileStore.getState().transfers.find((t) => t.sessionId === sessionId)
-      if (existing) updateTransfer(existing.id, { state: phase, timestamp: Date.now() })
+      const store = useFileStore.getState()
+      const existing = store.transfers.find((t) => t.sessionId === sessionId)
+      if (!existing) return
+      // The row has to mirror the phase the engine is actually in — it used to be set
+      // once at session establishment, so a receive-side stall showed a state the engine
+      // had already left. The engine's 'failed' and the UI's 'error' are the same word
+      // for a transfer that stopped.
+      const state = phase === 'failed' ? 'error' : phase
+      store.updateTransfer(existing.id, { state, timestamp: Date.now() })
+      // The moment worth a line in the log is the one a field test cannot see from a
+      // progress bar: we answered, and the peer has not sent anything since.
+      if (phase === 'awaiting-block') {
+        useEventStore.getState().addEvent({
+          time: Date.now(),
+          text: `[File] Answered "OK" to ${existing.station} for "${existing.filename}" — waiting for the first block`,
+          type: 'frame',
+        })
+      }
+      // A completed download has to land somewhere, which is what D-RATS does: its
+      // receiver writes the file straight into the File Transfer Path. A row stuck at
+      // 100% that needs another click before anything is on disk is not a finished
+      // download, so the received bytes are written as soon as they inflate. A name
+      // conflict is left to the Save button, because overwriting a user's file without
+      // asking is the one thing here that would lose data.
+      if (phase === 'complete' && existing.direction === 'receive') {
+        const data = fileTransfer.getCompletedData(sessionId)
+        const local = useLocalFilesStore.getState()
+        if (!data || !local.handle) return
+        if (local.permission !== 'granted') {
+          useEventStore.getState().addEvent({
+            time: Date.now(),
+            text: `[File] "${existing.filename}" received — the shared folder needs permission re-granted (click Reconnect in the Files tab) before it can be saved`,
+            type: 'frame',
+          })
+          return
+        }
+        if (local.files.some((f) => f.name === existing.filename)) {
+          useEventStore.getState().addEvent({
+            time: Date.now(),
+            text: `[File] "${existing.filename}" received — the shared folder already has a file with that name; use Save on the transfer row to overwrite it`,
+            type: 'frame',
+          })
+          return
+        }
+        const label = useConfigStore.getState().config.fileTransferPath || local.folderName || 'the shared folder'
+        void local
+          .addFile(existing.filename, data)
+          .then(() => {
+            // The row shows where the file landed, so a field test can tell a saved
+            // download from one that only reached 100%. Path is read through getState():
+            // these engine callbacks are registered once, so a captured `config` would
+            // report the path the app had at first mount, not the one set since.
+            useFileStore.getState().updateTransfer(existing.id, { savedTo: label })
+            useEventStore.getState().addEvent({
+              time: Date.now(),
+              text: `[File] Saved "${existing.filename}" to ${label}`,
+              type: 'frame',
+            })
+          })
+          .catch((err) =>
+            useEventStore.getState().addEvent({
+              time: Date.now(),
+              text: `[File] Could not save "${existing.filename}": ${err instanceof Error ? err.message : String(err)}`,
+              type: 'frame',
+            }),
+          )
+      }
+    })
+    // Only the receive side reports a cause, because its wait runs detached from any
+    // caller that could catch an error; the send side still throws to whoever created
+    // the row. What this adds is the reason a transfer sits at 0% instead of closing
+    // silently after the idle window.
+    fileTransfer.setOnFailure((sessionId, station, reason) => {
+      const store = useFileStore.getState()
+      const existing = store.transfers.find((t) => t.sessionId === sessionId)
+      if (existing) store.updateTransfer(existing.id, { state: 'error', timestamp: Date.now() })
+      useEventStore.getState().addEvent({
+        time: Date.now(),
+        text: `[File] Transfer with ${station} stopped: ${reason}`,
+        type: 'frame',
+      })
     })
     fileTransfer.setOnNoAck((sessionId, peerStation, pendingSeqs, reason) => {
       useEventStore.getState().addEvent({

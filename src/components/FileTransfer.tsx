@@ -60,11 +60,11 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   )
 
   const handleSave = useCallback(
-    async (sessionId: number, filename: string) => {
+    async (id: string, sessionId: number, filename: string) => {
       const data = fileRef.current?.getCompletedData(sessionId)
       if (!data) return
 
-      const { handle, files, addFile } = useLocalFilesStore.getState()
+      const { handle, files, addFile, folderName } = useLocalFilesStore.getState()
       if (handle) {
         const exists = files.some((f) => f.name === filename)
         if (exists && !window.confirm(`"${filename}" already exists in the shared folder. Overwrite it?`)) {
@@ -79,10 +79,11 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
         // Save alongside the shared files, same as D-RATS's download_dir —
         // not the browser's generic Downloads folder.
         await addFile(filename, data)
-        const path = useConfigStore.getState().config.fileTransferPath
+        const path = useConfigStore.getState().config.fileTransferPath || folderName || 'the shared folder'
+        updateTransfer(id, { savedTo: path, timestamp: Date.now() })
         useEventStore.getState().addEvent({
           time: Date.now(),
-          text: `[File] Saved "${filename}" to ${path || 'the shared folder'}${exists ? ' (overwritten)' : ''}`,
+          text: `[File] Saved "${filename}" to ${path}${exists ? ' (overwritten)' : ''}`,
           type: 'frame',
         })
         return
@@ -99,8 +100,9 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
       a.download = filename
       a.click()
       URL.revokeObjectURL(url)
+      updateTransfer(id, { savedTo: "the browser's downloads folder", timestamp: Date.now() })
     },
-    [fileRef],
+    [fileRef, updateTransfer],
   )
 
   return (
@@ -154,20 +156,30 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
               {t.state === 'offer-unacked' && t.transferred === 0 && (
                 <span className="transfer-hint">the peer has not received the offer block</span>
               )}
+              {t.state === 'awaiting-response' && t.transferred === 0 && (
+                <span className="transfer-hint">the offer was acked; the peer has not answered it</span>
+              )}
+              {t.state === 'awaiting-block' && t.transferred === 0 && (
+                <span className="transfer-hint">we answered "OK"; nothing has come back from the peer yet</span>
+              )}
               {(t.state === 'negotiating' ||
                 t.state === 'awaiting-offer' ||
                 t.state === 'transferring' ||
                 t.state === 'offer' ||
                 t.state === 'offer-unacked' ||
-                t.state === 'awaiting-response') && (
+                t.state === 'awaiting-response' ||
+                t.state === 'awaiting-block') && (
                 <button className="btn btn-danger-outline btn-sm" onClick={() => handleAbort(t.id, t.sessionId)}>
                   Stop
                 </button>
               )}
               {t.state === 'complete' && t.direction === 'receive' && (
-                <button className="btn btn-secondary btn-sm" onClick={() => void handleSave(t.sessionId, t.filename)}>
-                  Save
-                </button>
+                <>
+                  {t.savedTo && <span className="transfer-hint">saved to {t.savedTo}</span>}
+                  <button className="btn btn-secondary btn-sm" onClick={() => void handleSave(t.id, t.sessionId, t.filename)}>
+                    Save
+                  </button>
+                </>
               )}
             </div>
           </div>

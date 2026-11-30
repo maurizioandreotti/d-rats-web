@@ -172,10 +172,17 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
               <span className="transfer-pct">
                 {formatPct(t.transferred, t.size)}
                 {t.transferred > 0 && ` (${formatSize(t.transferred)})`}
+                {t.speedBps !== undefined && ` (${t.speedBps} B/s)`}
+                {t.retries ? ` (${t.retries} retries)` : ''}
               </span>
             </div>
             <div className="transfer-state">
               {t.state}
+              {t.resumedFrom ? (
+                <span className="transfer-hint">
+                  resumed from {formatSize(t.resumedFrom)} kept in the shared folder from an earlier attempt
+                </span>
+              ) : null}
               {t.state === 'negotiating' && t.sessionId === -1 && (
                 <span className="transfer-hint">session not established yet</span>
               )}

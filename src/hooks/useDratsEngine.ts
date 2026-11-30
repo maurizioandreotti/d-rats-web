@@ -13,7 +13,7 @@ import { usePingStore } from '../store/ping-store'
 import { useStationStore } from '../store/station-store'
 import { useFileStore } from '../store/file-store'
 import { useLocalFilesStore } from '../store/local-files-store'
-import { readFolderFile } from '../engine/local-files'
+import { readFolderFile, partialStoreFor } from '../engine/local-files'
 import { useConfigStore } from '../store/config-store'
 import { useEventStore } from '../store/event-store'
 import type { DDT2Frame } from '../types'
@@ -175,6 +175,11 @@ export function useDratsEngine() {
       blockSizeBytes: config.blockSizeBytes,
       pipelineBlocks: config.pipelineBlocks,
     })
+    // A stalled download leaves its compressed prefix as `<name>.part` in the picked folder, and
+    // the next offer for the same name is answered `RESUME:<size>` instead of "OK" — the only way
+    // a file can finish on a link that carries ~120 bytes per attempt. Without a picked folder
+    // there is nothing to resume from, so the engine keeps answering "OK".
+    fileTransfer.setPartialStore(partialStoreFor(() => useLocalFilesStore.getState().handle))
     // Attribute an undecodable span to the transfer its header names, so a failure can report
     // how many frames arrived and how many could not be read instead of assuming the peer
     // stopped answering. A span with no readable header cannot be attributed to anything.
@@ -203,13 +208,19 @@ export function useDratsEngine() {
         type: 'frame',
       })
     })
-    fileTransfer.setOnProgress((_filename, transferred, total, sessionId) => {
+    fileTransfer.setOnProgress((_filename, transferred, total, sessionId, info) => {
       const store = useFileStore.getState()
       const existing = store.transfers.find((t) => t.sessionId === sessionId)
-      console.log('[onProgress]', { filename: _filename, transferred, total, sessionId, found: !!existing, existingId: existing?.id })
       if (existing) {
         const state = transferred >= total ? 'complete' : transferred > 0 ? 'transferring' : existing.state
-        updateTransfer(existing.id, { transferred, state, timestamp: Date.now() })
+        updateTransfer(existing.id, {
+          transferred,
+          state,
+          timestamp: Date.now(),
+          speedBps: info?.speedBps,
+          retries: info?.retries,
+          resumedFrom: info?.resumedFrom,
+        })
       }
     })
     fileTransfer.setOnDrop((sessionId, fromStation, frameType) => {
@@ -320,6 +331,10 @@ export function useDratsEngine() {
     rpc.setFileTransferEngine(fileTransfer)
     rpc.setPullGate(() => useConfigStore.getState().config.allowRemoteFileTransfers)
     rpc.setDeletePassword(() => useConfigStore.getState().config.remoteDeletePassword)
+    // Read from config on every request, as the password is, so a change in the Config panel takes
+    // effect without recreating the engine. The default is empty, which denies every remote delete —
+    // matching D-RATS's shipped default rather than accepting requests it would refuse.
+    rpc.setDeleteAllowList(() => useConfigStore.getState().config.remoteDeleteAllowList)
     rpc.setFileProvider({
       list: async () => {
         const { files, handle, permission } = useLocalFilesStore.getState()

@@ -61,6 +61,7 @@ const DEFAULT_CONFIG: AppConfig = {
   autoConnect: false,
   allowRemoteFileTransfers: true,
   remoteDeletePassword: '',
+  remoteDeleteAllowList: '',
   fileTransferPath: '',
   // The reference's configured defaults (config_defaults.py: 512 / 4). Block size is a wire
   // parameter both ends must share — it is not negotiated on the link.

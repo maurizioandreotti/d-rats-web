@@ -396,6 +396,20 @@ export function ConfigPanel() {
         </div>
         <p className="help-text">Allow remote stations to pull files from your Local folder.</p>
         <div className="form-row">
+          <label htmlFor="delete-from">Allow file deletes from</label>
+          <input
+            id="delete-from"
+            type="text"
+            value={config.remoteDeleteAllowList}
+            onChange={(e) => updateConfig({ remoteDeleteAllowList: e.target.value })}
+            placeholder="Comma-separated callsigns, blank denies everyone"
+          />
+        </div>
+        <p className="help-text">
+          D-RATS checks this list before the password, so a station that is not on it is refused
+          even with the right password. Blank is the reference default and denies every remote delete.
+        </p>
+        <div className="form-row">
           <label htmlFor="delete-passwd">Remote Delete Password</label>
           <input
             id="delete-passwd"

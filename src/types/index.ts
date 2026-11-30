@@ -51,6 +51,12 @@ export interface DDT2Header {
 export interface DDT2Frame {
   header: DDT2Header
   data: Uint8Array
+  // How many bytes this frame occupied on the wire: [SOB] + escaped payload + [EOB].
+  // Only a frame decoded from a real span has it, and the link-rate estimate needs it because
+  // `data` is the inflated payload, not what the wire carried. The reference's rate is
+  // `len(frame.get_packed())` — the escaped length plus the two markers — so a rate built from
+  // `data.byteLength` alone is a different quantity and gives a different wait.
+  wireBytes?: number
 }
 
 export const SessionType = {
@@ -88,6 +94,15 @@ export interface FileTransferItem {
   // to say where the bytes went, because "100%" on a download that still needs a click is
   // not a finished download.
   savedTo?: string
+  // The two numbers the reference's own status line shows and a field test compares against:
+  // bytes/s measured since the transfer started, and the blocks put on the air again. A row
+  // that reads "0% (0 B/s) (23 retries)" is a link losing blocks; one that reads
+  // "0% (0 B/s) (0 retries)" is a peer that is not answering. They are fixed differently.
+  speedBps?: number
+  retries?: number
+  // Bytes the receiver took from an existing `<name>.part` before answering, so a resumed
+  // transfer says where it started instead of looking like it began at 0.
+  resumedFrom?: number
 }
 
 export interface RemoteFileEntry {
@@ -152,6 +167,10 @@ export interface AppConfig {
   // Matches D-RATS's remote_admin_passwd — empty means remote delete is
   // always rejected regardless of what a request sends.
   remoteDeletePassword: string
+  // Matches D-RATS's settings/delete_from ("Allow file deletes from"): a comma-separated
+  // callsign list checked before the password. Empty is the reference's default and denies
+  // every remote delete, because no callsign matches an empty list.
+  remoteDeleteAllowList: string
   // D-RATS's settings.ddt_block_size (config UI: 32–4096, steps of 32, default 512).
   // A block is an opaque slice of one zlib stream with no size field on the wire, so the
   // value cannot be negotiated: both ends have to be configured with the same number.

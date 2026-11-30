@@ -15,6 +15,12 @@ export const SESSION_CHAT = 1
 // Fixed by registration-order convention (control, chat, rpc), matching
 // reference D-RATS peers — never negotiated over the control channel.
 export const SESSION_RPC = 2
+// The reference reserves 3 for its sniffer session (mainapp.py registers
+// chat=1, rpc=2, sniffer=3 at startup), and `session_coordinator.py:_new_session()`
+// refuses to run any session with an id <= 3 ("Skip control, chat, sniff, rpc"). So a
+// negotiated session cannot use any of the first four ids: the first one a peer will
+// accept is 4. The ids 0-2 are also used as plain-text ad-hoc slots.
+export const SESSION_SNIFFER = 3
 // Ad-hoc, unnegotiated slot used for plain-text "position?" requests (and
 // whatever position-bearing text comes back on it) — not part of the
 // control-channel handshake, same spirit as SESSION_CHAT/SESSION_RPC.
@@ -247,7 +253,7 @@ export async function decodeAttempt(
   }
 
   return {
-    frame: { header, data },
+    frame: { header, data, wireBytes: wireData.length },
     failure: null,
   }
 }

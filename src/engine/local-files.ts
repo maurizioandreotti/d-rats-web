@@ -3,6 +3,8 @@
 // (main_files.py's LocalFileView, dratspathspanel.py's "File Transfer
 // Path") instead of an in-browser-memory file list.
 
+import type { PartialFileStore } from './file'
+
 const DB_NAME = 'drats-web'
 const STORE_NAME = 'handles'
 const FOLDER_HANDLE_KEY = 'sharedFolder'
@@ -127,5 +129,29 @@ export async function removeFolderFile(handle: FileSystemDirectoryHandle, name: 
     return true
   } catch {
     return false
+  }
+}
+
+// The engine's `<name>.part` files live in the same picked folder as the received file, which is
+// what makes a resumed transfer land next to the file it belongs to — the same place D-RATS keeps
+// its part files in `download_dir`. The handle is read at call time because the folder can be
+// re-picked between sessions, and permission can be revoked after a reload; both are reported as
+// the write failing, which is the fact the engine then logs.
+export function partialStoreFor(getHandle: () => FileSystemDirectoryHandle | null): PartialFileStore {
+  return {
+    read: async (name) => {
+      const handle = getHandle()
+      return handle ? await readFolderFile(handle, name) : null
+    },
+    write: async (name, data) => {
+      const handle = getHandle()
+      if (!handle) throw new Error('no shared folder selected')
+      await writeFolderFile(handle, name, data)
+    },
+    remove: async (name) => {
+      const handle = getHandle()
+      if (!handle) return
+      await removeFolderFile(handle, name)
+    },
   }
 }

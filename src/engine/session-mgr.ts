@@ -50,9 +50,11 @@ export class SessionManager {
   private station = 'CQCQCQ'
   private heardStations = new Map<string, number>()
   private stationPorts = new Map<string, string>()
-  // 0=control, 1=chat, 2=rpc are fixed slots; dynamically negotiated
-  // sessions (e.g. file transfer) start allocating from 3.
-  private nextSessionId = 3
+  // 0=control, 1=chat, 2=rpc, 3=sniffer are fixed slots the reference registers at
+  // startup, so dynamically negotiated sessions (file transfer, RPC jobs) start at 4.
+  // Handing out one of the first four ids is what makes a real peer treat our frames as
+  // belonging to its own control/chat/rpc/sniffer session.
+  private nextSessionId = 4
 
   // Configurable retry timing (for testing)
   private newSessionRetries = NEW_SESSION_RETRIES
@@ -401,7 +403,9 @@ export class SessionManager {
 
   generateSessionId(): number {
     if (this.nextSessionId > 254) {
-      for (let id = 3; id <= 254; id++) {
+      // The reference wraps at 255 and takes the first free slot; the reserved 0-3 are
+      // never handed out, because they are its own control/chat/rpc/sniffer sessions.
+      for (let id = 4; id <= 254; id++) {
         if (!this.sessions.has(id)) return id
       }
       throw new Error('No free session IDs available')

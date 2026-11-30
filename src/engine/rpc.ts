@@ -125,6 +125,7 @@ export class RPCEngine {
   private fileTransfer: FileTransferEngine | null = null
   private fileProvider: FileProvider | null = null
   private pullGate: (() => boolean) | null = null
+  private deleteAllowList: (() => string) | null = null
   private deletePassword: (() => string) | null = null
   private onPullSend: PullTriggeredSendCallback | null = null
   private onPullSendError: PullSendErrorCallback | null = null
@@ -158,6 +159,15 @@ export class RPCEngine {
   // means remote delete is always rejected, regardless of what's sent.
   setDeletePassword(getPassword: () => string): void {
     this.deletePassword = getPassword
+  }
+
+  // D-RATS's settings/delete_from ("Allow file deletes from"): a comma-separated callsign list
+  // checked *before* the password in `rpc_file_delete()`. A station that is not on it is refused
+  // even with the right password, and the shipped default is empty — `"".upper().split(",")` is
+  // `[""]`, which no callsign matches, so an unconfigured install denies every remote delete.
+  // Enforcing only the password, as this engine used to, accepts requests D-RATS would refuse.
+  setDeleteAllowList(getAllowList: () => string): void {
+    this.deleteAllowList = getAllowList
   }
 
   setOnPullSend(cb: PullTriggeredSendCallback): void {
@@ -277,8 +287,22 @@ export class RPCEngine {
       const filename = args.fn
       if (!filename) return { rc: 'Missing filename' }
 
+      // The order is what a real D-RATS peer sees, and it is not interchangeable: `delete_from`
+      // decides whether this station may ask at all, the password only applies after that. A
+      // station off the list gets "Access denied for <station>" even with the right password.
+      const permlist = (this.deleteAllowList?.() ?? '').toUpperCase().split(',')
+      if (!permlist.includes(requester.trim().toUpperCase())) {
+        return { rc: `Access denied for ${requester}` }
+      }
+
       const configured = this.deletePassword?.() ?? ''
       if (!configured || args.passwd !== configured) return { rc: 'Incorrect password' }
+
+      // A peer-supplied name is not a path — the same rule the Local pane applies before writing,
+      // and the reference's own guard before `os.remove()`.
+      if (filename.includes('/') || filename.includes('\\')) {
+        return { rc: 'Access denied (file contains slash)' }
+      }
 
       const removed = (await this.fileProvider?.remove(filename)) ?? false
       return removed ? { rc: 'OK' } : { rc: 'File not found' }

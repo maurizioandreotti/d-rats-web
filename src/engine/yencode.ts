@@ -37,6 +37,17 @@ export function illegalYencPositions(data: Uint8Array): number[] {
   return bad
 }
 
+// How many bytes the encoder would put on the wire for a payload. stateful.py's rate
+// measurement divides by `len(frame.get_packed())` on the received side, which is the escaped
+// length plus the two markers, so the estimate has to be made from the same quantity.
+export function yencodeLength(data: Uint8Array, banned: Uint8Array = DEFAULT_BANNED): number {
+  let length = 0
+  for (const byte of data) {
+    length += byte === ESCAPE || banned.includes(byte) ? 2 : 1
+  }
+  return length
+}
+
 export function yencode(
   data: Uint8Array,
   banned: Uint8Array = DEFAULT_BANNED,

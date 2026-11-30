@@ -1,8 +1,13 @@
 import type { DDT2Frame } from '../types'
 import { SessionManager } from './session-mgr'
 import { SESSION_TYPE_FILEXFER } from './control'
-import { deflate, inflate } from './ddt2'
+import { deflate, inflate, ENCODED_HEADER, ENCODED_TRAILER, HEADER_SIZE } from './ddt2'
+import { yencodeLength } from './yencode'
 import type { DecodeFailureReason } from './decode-failure'
+// The same name rule the Local pane uses. A `.part` name is built from a peer-supplied
+// filename, so both paths have to reject the same shapes; keeping it in one place is what
+// stops the engine writing where the pane would refuse.
+import { isWritableName } from './local-files'
 
 // Block size is a wire parameter, not a local one: a block is an opaque byte slice of one
 // continuous zlib stream with no size field in the frame, so a peer decodes whatever it is
@@ -44,12 +49,68 @@ export function clampPipelineBlocks(value: number): number {
 export function windowBlocksFor(blockSize: number, pipeline: number): number {
   return Math.max(2, Math.min(pipeline, Math.floor(4096 / blockSize)))
 }
+
+// The same window with the dynamic part `queue_next()` adds: `out_limit + __full_acks`, clamped to
+// [2, floor(4096/block_size)]. `windowBlocksFor` is the configured number the UI shows and the peer
+// has to be set to; this is what the reference is actually using at any moment, and a fixed window
+// cannot reproduce it — a peer running the reference will not agree with one.
+export function windowLimitFor(blockSize: number, pipeline: number, fullAcks: number): number {
+  const hardLimit = Math.floor(4096 / blockSize)
+  const limit = pipeline + fullAcks
+  if (limit < 2) return 2
+  return Math.min(limit, hardLimit)
+}
 // Base REQACK wait, in ms — D-RATS's stateful.py grows this per attempt
 // (4s, 8s, 12s, 16s... i.e. base * (attempt+1)) rather than using a fixed
 // wait, since a real half-duplex radio link's round trip can easily exceed
-// a short fixed timeout, causing spurious retries.
+// a short fixed timeout, causing spurious retries. This is the schedule *after*
+// a request has gone unanswered; the first wait for a window is an estimate from
+// the measured link rate (see `ackWaitMs`), not this number.
 export const FILE_MIN_TIMEOUT_MS = 4000
 export const FILE_OFFER_RESPONSE_TIMEOUT_MS = 20000
+// stateful.py's `is_timeout()`: the first wait for a window is not a fixed number but
+// `pending_wire_bytes / rate * 1.5`, where `rate` is the round-trip rate the session has
+// measured and 80 when nothing has been measured yet, with a 12 s floor so a small request
+// cannot be mistaken for an instant turnaround. On the 2026-11-29 field link this is what
+// decides how many bursts go on the air: with blocks of 64 bytes and a window of 2 the
+// reference waits ~12 s per pass, while a fixed 4 s wait retried three times as often —
+// and the part of a transmission that never arrives is its beginning, so more passes means
+// more lost heads, not more chances.
+// The unit has to be kept as the reference computes it: it labels this "bps" but divides a
+// byte count by seconds, so its 80 is 80 bytes/s (640 bps). Reading the label literally
+// would make every wait eight times longer than the reference's.
+export const FILE_MIN_LINK_RATE_BPS = 80
+export const FILE_ACK_TIMEOUT_FLOOR_MS = 12000
+// stateful.py's `calculate_rtt()` only trusts a measurement when the window was big enough
+// (`size > 300`); otherwise it keeps the last known rate, or leaves it 0 so `is_timeout()`
+// falls back to the worst case. Small request frames are therefore never measured.
+export const RATE_MEASURE_MIN_BYTES = 300
+// file.py's `write(data[offset:], timeout=120)`: the per-block ACK wait on the send side is
+// 120 s, longer than the worker's 90 s idle bound, because a whole file is one `write()` and
+// each block gets its own wait. The two bounds have to be reported as two numbers or a field
+// log cannot be compared with the peer's debug output.
+export const FILE_BLOCK_ACK_TIMEOUT_MS = 120000
+
+// `is_timeout()`, in milliseconds, for the pass that is about to be waited out. It is not one
+// number: the first wait for a window is the rate estimate with the 12 s floor, and from the
+// second pass on it is the per-attempt backoff (`4 + attempts*4` seconds), which is what a field
+// log sees as the passes slowing down. Kept as a pure function so the two branches can be checked
+// without waiting out a real link.
+export function windowWaitMsFor(opts: {
+  pendingWire: number
+  // Rate already measured for this session; 0 means nothing trustworthy yet.
+  rateBps: number
+  attempt: number
+  floorMs: number
+  minTimeoutMs: number
+  minRateBps: number
+}): number {
+  if (opts.attempt > 0) return opts.minTimeoutMs * (opts.attempt + 1)
+  const rate = opts.rateBps > 0 ? opts.rateBps : opts.minRateBps
+  if (rate <= 0) return opts.floorMs
+  // `pending_wire / rate` is seconds; x1500 is the reference's 1.5 factor in ms.
+  return Math.max(opts.floorMs, (opts.pendingWire / rate) * 1500)
+}
 // Plain-language reading of each decode failure, used in a transfer's cause line so the
 // operator can act from one log entry: which of these is a bit flip, which is lost bytes,
 // and which is a wrong zlib stream. See decode-failure.ts for the per-frame detail.
@@ -72,11 +133,24 @@ const STATEFUL_TYPE_ACK = 1
 const STATEFUL_TYPE_DAT = 4
 const STATEFUL_TYPE_REQACK = 5
 
+// What the progress line has to carry to be comparable with D-RATS's own
+// `"<pct>% <speed B/s> (<Total> <bytes>) (<n> retries)"`: the rate measured over the whole
+// transfer and the number of blocks put on the air again. Without retries a field test cannot
+// tell a link that is working slowly from a link that is working at all.
+export type FileTransferProgressInfo = {
+  speedBps: number
+  retries: number
+  // Bytes already taken from a `<name>.part` when this transfer started, so a resumed row can
+  // say where it began instead of looking like it started from 0.
+  resumedFrom: number
+}
+
 export type FileTransferProgressCallback = (
   filename: string,
   transferred: number,
   total: number,
   sessionId: number,
+  info?: FileTransferProgressInfo,
 ) => void
 export type FileOfferCallback = (filename: string, size: number, sessionId: number, fromStation: string) => void
 export type FileTransferDropCallback = (sessionId: number, fromStation: string, frameType: number) => void
@@ -113,14 +187,45 @@ export type FileTransferFailureCallback = (sessionId: number, station: string, r
 // "Sending NAK for block %i" but never puts a NAK on the wire — the payload is
 // simply the subset of blocks the receiver has). So a wait has to know whether
 // a frame arrived, not only which blocks it acknowledged.
+// `bytes` is the wire size of the answer (header + payload), which is half of what
+// stateful.py's `calculate_rtt()` divides by elapsed time; without it a rate can only
+// be estimated from what we sent, and the reference measures the round trip.
 interface AckInbox {
   seqs: Set<number>
   frameSeen: boolean
+  bytes: number
 }
 
 // An answer only counts as progress when it acknowledges what the wait is asking for.
 function covers(acked: Set<number>, wanted: number[]): boolean {
   return wanted.length > 0 && wanted.every((s) => acked.has(s))
+}
+
+// The rate estimate is only comparable with the peer's debug log if it is built from the same
+// quantities the reference divides by, and those are two different units:
+//   - sent side: `block._xmit_z` = 25-byte header + compressed payload, no markers, no escapes;
+//   - received side: `len(frame.get_packed())`, the frame as it appears on the wire.
+// A third unit would give a different rate, and therefore a different number of passes per
+// minute, which is exactly the behaviour a field log is being compared against.
+function sentWireSize(payloadBytes: number): number {
+  return HEADER_SIZE + payloadBytes
+}
+
+// The quantity the reference's rate divides by on the received side. When the frame came from a
+// real span we already have it; for a frame built in memory (a test harness) the best available
+// equivalent is the escaped length of the payload, which is what get_packed() would produce for
+// an uncompressed frame.
+function receivedWireSize(frame: DDT2Frame): number {
+  return frame.wireBytes ?? ENCODED_HEADER.length + yencodeLength(frame.data) + ENCODED_TRAILER.length
+}
+
+// A data block as the reference's outq holds it: sequence number, payload, and whether it has
+// already been put on the air. `send_blocks()` counts a retry when it re-sends a block whose
+// sent flag was already set, so the count in the progress line is re-sent blocks, not passes.
+interface DataBlock {
+  seq: number
+  data: Uint8Array
+  sent: boolean
 }
 
 // The receive-side wait has to tell three outcomes apart, because they lead to
@@ -129,6 +234,21 @@ function covers(acked: Set<number>, wanted: number[]): boolean {
 // goes out again), or silence (only the request is repeated, as send_blocks() does
 // while an ack is still outstanding).
 type ReceiveActivity = { kind: 'data' | 'ack' | 'nothing'; acked: Set<number> }
+
+// Where a half-received file survives between sessions. The reference keeps it as
+// `<name>.part` in its download_dir: the compressed prefix, not a partial file on disk,
+// because a zlib stream cannot be decompressed halfway. A new session for the same name
+// then answers `RESUME:<offset>` instead of "OK" and the sender streams from that byte.
+// On a link that carries ~120 bytes per attempt this is the only mechanism that can finish
+// a file, since no single session can hold the whole stream. The engine is given the store
+// so the same logic runs against a real picked folder and against a test double.
+// Implementations must treat the filename as peer-supplied: reject a name with a slash or a
+// lone dot before touching the filesystem.
+export interface PartialFileStore {
+  read(filename: string): Promise<Uint8Array | null>
+  write(filename: string, data: Uint8Array): Promise<void>
+  remove(filename: string): Promise<void>
+}
 
 // 'offer-unacked' is the sender waiting for the offer block itself to be
 // acknowledged; 'awaiting-response' is the sender after that ack, waiting for
@@ -182,6 +302,27 @@ interface TransferState {
   // The last answer the peer gave, in the form that changes the diagnosis: an empty ACK
   // proves it reads us, no answer at all proves it does not.
   lastAnswer: 'empty_ack' | 'acked' | 'silent' | null
+  // stateful.py's `__full_acks`: the window is not the configured number but that number
+  // plus this counter, which grows while an ACK leaves blocks outstanding and shrinks when
+  // an ACK covers everything or a request has to be asked again. A fixed window cannot show
+  // this, and a peer that runs the reference will not agree with one.
+  fullAcks: number
+  // `stats["retries"]` and the clock it is measured from, so a progress line can be read the
+  // same way as the peer's own ("<pct>% <speed B/s> (<Total> <bytes>) (<n> retries)").
+  retries: number
+  transferred: number
+  startAt: number
+  // `self._rtr`, the round-trip rate in bytes/second, and the measurement window that
+  // produces it. Only a window bigger than RATE_MEASURE_MIN_BYTES is trusted.
+  measuredRate: number
+  rttStart: number
+  rttSize: number
+  // Bytes taken from a `<name>.part` before the answer went out, so a resumed transfer
+  // reports its progress from the offset instead of from 0.
+  resumedFrom: number
+  // Whether this transfer has already left its `.part` behind, so the completed file and the
+  // failure path cannot both write it.
+  partialSaved: boolean
 }
 
 export class FileTransferEngine {
@@ -197,6 +338,14 @@ export class FileTransferEngine {
   // schedule, which no unit test can wait out.
   private minTimeoutMs = FILE_MIN_TIMEOUT_MS
   private idleTimeoutMs = FILE_IDLE_TIMEOUT_MS
+  private ackTimeoutFloorMs = FILE_ACK_TIMEOUT_FLOOR_MS
+  private blockAckTimeoutMs = FILE_BLOCK_ACK_TIMEOUT_MS
+  private minRateBps = FILE_MIN_LINK_RATE_BPS
+  // Set by the layer that owns a real filesystem (the Files tab's picked folder) so a
+  // stalled download leaves a `.part` behind and the next session can resume from it.
+  // Without a store the engine behaves as it always has: every offer answered "OK",
+  // every session starting the file from byte 0.
+  private partialStore: PartialFileStore | null = null
   // Block size and outstanding window come from config (the wire parameter a real D-RATS
   // peer also has to be set to), defaulted to the reference's values. Clamped to the
   // reference's UI range so nothing we put on the wire is outside what D-RATS accepts.
@@ -223,27 +372,55 @@ export class FileTransferEngine {
     this.sessionManager.setOnIncomingSession((localId, sessionType, sourceStation) => {
       if (sessionType !== SESSION_TYPE_FILEXFER) return
 
-      this.activeTransfers.set(localId, {
-        sessionId: localId,
-        destStation: sourceStation,
-        filename: '',
-        totalSize: 0,
-        originalSize: 0,
-        direction: 'receive',
-        phase: 'awaiting-offer',
-        oseq: 0,
-        chunks: [],
-        decodedData: null,
-        recvList: new Set(),
-        outOfOrder: new Map(),
-        expectedSeq: 0,
-        lastSeq: -1,
-        receivedBytes: 0,
-        framesSeen: 0,
-        undecodable: new Map(),
-        lastAnswer: null,
-      })
+      this.activeTransfers.set(
+        localId,
+        this.makeState({
+          sessionId: localId,
+          destStation: sourceStation,
+          direction: 'receive',
+          phase: 'awaiting-offer',
+        }),
+      )
     })
+  }
+
+  // Both directions need the same counters (window growth, retries, measured rate), which is
+  // why the state is built here once instead of in two places that had already drifted apart.
+  private makeState(init: {
+    sessionId: number
+    destStation: string
+    direction: 'send' | 'receive'
+    phase: TransferPhase
+  }): TransferState {
+    return {
+      sessionId: init.sessionId,
+      destStation: init.destStation,
+      filename: '',
+      totalSize: 0,
+      originalSize: 0,
+      direction: init.direction,
+      phase: init.phase,
+      oseq: 0,
+      chunks: [],
+      decodedData: null,
+      recvList: new Set(),
+      outOfOrder: new Map(),
+      expectedSeq: 0,
+      lastSeq: -1,
+      receivedBytes: 0,
+      framesSeen: 0,
+      undecodable: new Map(),
+      lastAnswer: null,
+      fullAcks: 0,
+      retries: 0,
+      transferred: 0,
+      startAt: Date.now(),
+      measuredRate: 0,
+      rttStart: 0,
+      rttSize: 0,
+      resumedFrom: 0,
+      partialSaved: false,
+    }
   }
 
   setOnProgress(cb: FileTransferProgressCallback): void {
@@ -286,10 +463,28 @@ export class FileTransferEngine {
 
   // Same shape as SessionManager.setRetryTiming: the retry schedule is a real
   // link's timing (seconds to minutes), so a test that wants to see a stalled
-  // transfer actually report its cause has to be able to shorten it.
-  setHandshakeTiming(opts: { minTimeoutMs?: number; idleTimeoutMs?: number }): void {
+  // transfer actually report its cause has to be able to shorten it. The floor is
+  // part of the schedule, not decoration: the first wait for a window is the rate
+  // estimate with a 12 s minimum, and a test that only shortens the base would still
+  // sit on the floor.
+  setHandshakeTiming(opts: {
+    minTimeoutMs?: number
+    idleTimeoutMs?: number
+    timeoutFloorMs?: number
+    blockAckTimeoutMs?: number
+    minRateBps?: number
+  }): void {
     if (opts.minTimeoutMs !== undefined) this.minTimeoutMs = opts.minTimeoutMs
     if (opts.idleTimeoutMs !== undefined) this.idleTimeoutMs = opts.idleTimeoutMs
+    if (opts.timeoutFloorMs !== undefined) this.ackTimeoutFloorMs = opts.timeoutFloorMs
+    if (opts.blockAckTimeoutMs !== undefined) this.blockAckTimeoutMs = opts.blockAckTimeoutMs
+    if (opts.minRateBps !== undefined) this.minRateBps = opts.minRateBps
+  }
+
+  // Given by the layer that owns a real folder. Null keeps the old behaviour: no `.part`
+  // is ever written, and no `RESUME` is ever sent.
+  setPartialStore(store: PartialFileStore | null): void {
+    this.partialStore = store
   }
 
   // Clamped to the reference's ranges (config UI: block size 32–4096 in steps of 32,
@@ -300,9 +495,112 @@ export class FileTransferEngine {
     if (opts.pipelineBlocks !== undefined) this.pipelineBlocks = clampPipelineBlocks(opts.pipelineBlocks)
   }
 
-  // stateful.py's queue_next(): `min(out_limit, 4096 / block_size)`, floor 2.
-  private windowSize(): number {
-    return windowBlocksFor(this.blockSize, this.pipelineBlocks)
+  // The dynamic window the reference actually uses: `out_limit + __full_acks`, clamped to
+  // [2, floor(4096/block_size)]. `windowBlocksFor` (the configured number) is what the UI shows and
+  // what a peer has to be configured to; this is what the reference is using at any moment, and a
+  // fixed window cannot reproduce it — a peer running the reference will not agree with one.
+  private windowLimit(state: TransferState): number {
+    return windowLimitFor(this.blockSize, this.pipelineBlocks, state.fullAcks)
+  }
+
+  // The two waits stateful.py actually distinguishes, which one fixed timeout cannot express:
+  //   - the first wait for a window is `pending_wire / rate * 1.5` with a 12 s floor, so a small
+  //     request is not mistaken for an instant turnaround;
+  //   - once a request has gone unanswered, the schedule becomes `4 + attempts*4` seconds.
+  // This is `is_timeout()`, in ms, for the pass that is about to be waited out.
+  private windowWaitMs(state: TransferState, pendingWire: number, attempt: number): number {
+    return windowWaitMsFor({
+      pendingWire,
+      rateBps: state.measuredRate,
+      attempt,
+      floorMs: this.ackTimeoutFloorMs,
+      minTimeoutMs: this.minTimeoutMs,
+      minRateBps: this.minRateBps,
+    })
+  }
+
+  // `calculate_rtt()`: only a window bigger than 300 bytes is trusted, so the small
+  // REQACK/ACK exchanges never change the rate. On the 2026-11-29 link every frame that
+  // arrived was one of those small frames, which is why the reference kept estimating the
+  // worst-case 80 B/s and never shortened its waits.
+  private measureRate(state: TransferState, answerBytes: number, pendingWire: number): void {
+    if (state.rttStart === 0) return
+    state.rttSize += answerBytes + pendingWire
+    const seconds = (Date.now() - state.rttStart) / 1000
+    if (state.rttSize > RATE_MEASURE_MIN_BYTES && seconds > 0) {
+      state.measuredRate = state.rttSize / seconds
+    }
+    state.rttStart = 0
+    state.rttSize = 0
+  }
+
+  // Progress in the shape a field log compares with the peer's own line: percentage from the
+  // bytes counted so far, the rate since the transfer started, and the re-sent blocks.
+  private reportProgress(state: TransferState): void {
+    const seconds = (Date.now() - state.startAt) / 1000
+    this.onProgress?.(
+      state.filename,
+      Math.min(state.transferred, state.totalSize),
+      state.totalSize,
+      state.sessionId,
+      {
+        speedBps: seconds > 0 ? Math.round(state.transferred / seconds) : 0,
+        retries: state.retries,
+        resumedFrom: state.resumedFrom,
+      },
+    )
+  }
+
+  // `<name>.part` is what a stalled download leaves behind, and it is the compressed prefix, not
+  // a half-written file: a zlib stream cannot be decompressed halfway. The next session for the
+  // same name answers `RESUME:<offset>` and the sender streams from that byte, so a file can
+  // finish across several sessions on a link that carries ~120 bytes per attempt.
+  private partKey(filename: string): string {
+    return `${filename}.part`
+  }
+
+  // A peer-supplied name is not usable as a path, so the part file is only read or written
+  // when the name is one the filesystem can accept. Without this a garbled offer (a name from a
+  // checksum-mismatched frame) would reach the File System Access API as a slash or a lone dot.
+  private async readPartial(filename: string): Promise<Uint8Array | null> {
+    if (!this.partialStore || !isWritableName(filename)) return null
+    try {
+      return await this.partialStore.read(this.partKey(filename))
+    } catch (err) {
+      console.warn('[FileTransfer] Could not read the partial file:', err)
+      return null
+    }
+  }
+
+  private async removePartial(filename: string): Promise<void> {
+    if (!this.partialStore || !isWritableName(filename)) return
+    try {
+      await this.partialStore.remove(this.partKey(filename))
+    } catch (err) {
+      console.warn('[FileTransfer] Could not remove the partial file:', err)
+    }
+  }
+
+  private async persistPartial(state: TransferState): Promise<void> {
+    if (!this.partialStore || state.direction !== 'receive' || state.receivedBytes === 0) return
+    // The completed file and the failure paths both reach this, and a part file written after the
+    // transfer is already complete would be a stale prefix the next session resumes from — so one
+    // write per transfer is enough.
+    if (state.partialSaved) return
+    state.partialSaved = true
+    try {
+      const compressed = new Uint8Array(state.receivedBytes)
+      let offset = 0
+      for (const chunk of state.chunks) {
+        compressed.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      await this.partialStore.write(this.partKey(state.filename), compressed)
+    } catch (err) {
+      // A partial file that cannot be written is reported as itself: the transfer did not
+      // fail because of this, but the next session will not be able to resume from it.
+      console.warn('[FileTransfer] Could not save the partial file:', err)
+    }
   }
 
   // A span that could not be read is attributed to a transfer when its header named this
@@ -337,6 +635,16 @@ export class FileTransferEngine {
       const meaning = top ? DECODE_REASON_MEANING[top[0]] : 'unreadable spans'
       return `spans attributed to this session could not be read (${meaning}), ` +
         'so the link is not carrying whole blocks — lower the block size on both sides'
+    }
+    if (state.chunks.length > 0) {
+      // Part of the stream arrived and then stopped, which is the field shape on a link that can
+      // carry small frames but not a whole block: the bytes that arrived are kept as the part file,
+      // so the next session for the same name resumes from them instead of starting at 0.
+      return (
+        `the link carried ${state.chunks.length} block(s) (${state.receivedBytes} of ` +
+        `${state.totalSize} bytes) and then stopped; the prefix is kept as the part file so the next ` +
+        'session can resume from it'
+      )
     }
     if (state.lastAnswer === 'empty_ack') {
       return 'the peer kept answering with an ACK that acks nothing, so it never received our answer block'
@@ -379,6 +687,11 @@ export class FileTransferEngine {
   // side still throws to the caller that created the row.
   private failTransfer(state: TransferState, reason: string): void {
     this.setPhase(state, 'failed')
+    // A stalled download leaves its compressed prefix behind, which is what `recv_file()` does on
+    // a session that ends incomplete: the next offer for the same name is answered with
+    // RESUME:<size> and the transfer continues from there instead of starting at 0. Nothing is
+    // saved when nothing arrived, and the write itself is never the cause reported here.
+    void this.persistPartial(state)
     this.onFailure?.(state.sessionId, state.destStation, reason)
   }
 
@@ -487,10 +800,13 @@ export class FileTransferEngine {
     if (type === STATEFUL_TYPE_ACK) {
       let inbox = this.pendingAcked.get(sessionId)
       if (!inbox) {
-        inbox = { seqs: new Set(), frameSeen: false }
+        inbox = { seqs: new Set(), frameSeen: false, bytes: 0 }
         this.pendingAcked.set(sessionId, inbox)
       }
       inbox.frameSeen = true
+      // The wire size of the answer, not only its payload: `calculate_rtt()` divides the bytes that
+      // arrived by the elapsed time, and this answer is half of the measurement.
+      inbox.bytes += receivedWireSize(frame)
       for (const s of frame.data) inbox.seqs.add(s)
 
       // An answer that acks nothing is still an answer: it says the peer saw the
@@ -566,14 +882,24 @@ export class FileTransferEngine {
       try {
         state.decodedData = await inflate(compressed)
         this.setPhase(state, 'complete')
+        // `recv_file()` removes the part file after a successful write: the file is complete, so
+        // a leftover prefix would make the next session for the same name answer RESUME with an
+        // offset the peer cannot match, and the file would be written with a duplicated head.
+        await this.removePartial(state.filename)
       } catch (err) {
+        // A stream that cannot be inflated is kept as the compressed prefix, which is exactly what
+        // `recv_file()` does on a `zlib.error`: write `<name>.part` and let the next session resume
+        // from it. On a link that cannot carry a whole file this is the difference between a
+        // transfer that eventually finishes and one that starts from 0 every time.
+        await this.persistPartial(state)
         this.failTransfer(state, `received data did not inflate: ${err instanceof Error ? err.message : String(err)}`)
         console.error(`[FileTransfer] Failed to inflate received data for "${state.filename}":`, err)
       }
       void this.sessionManager.endSession(state.sessionId)
     }
 
-    this.onProgress?.(state.filename, Math.min(state.receivedBytes, state.totalSize), state.totalSize, state.sessionId)
+    state.transferred = state.receivedBytes
+    this.reportProgress(state)
   }
 
   // A plain property comparison narrows `state.phase`'s literal type across
@@ -653,7 +979,10 @@ export class FileTransferEngine {
         clearTimeout(timer)
         resolve(result)
       }
-      const timer = setTimeout(() => settle(this.pendingAcked.get(sessionId) ?? { seqs: new Set(), frameSeen: false }), timeoutMs)
+      const timer = setTimeout(
+        () => settle(this.pendingAcked.get(sessionId) ?? { seqs: new Set(), frameSeen: false, bytes: 0 }),
+        timeoutMs,
+      )
 
       this.ackWaiters.set(sessionId, (result, forced) => {
         if (!forced && !covers(result.seqs, wanted)) return
@@ -675,6 +1004,12 @@ export class FileTransferEngine {
       const settle = (activity: ReceiveActivity): void => {
         this.activityWaiters.delete(sessionId)
         clearTimeout(timer)
+        // The window's facts are read once. A pass that resolves without consuming them makes the
+        // next pass read the same answer again, and a stale "answered with nothing" then looks like
+        // a fresh answer: `stateful.py:373` clears `waiting_for_ack` only when an ACK frame
+        // actually arrives, so a pass whose wait merely elapsed keeps re-requesting instead of
+        // putting the block back on the air.
+        this.pendingActivity.delete(sessionId)
         resolve(activity)
       }
       const timer = setTimeout(() => settle(this.pendingActivity.get(sessionId) ?? { kind: 'nothing', acked: new Set<number>() }), timeoutMs)
@@ -709,9 +1044,19 @@ export class FileTransferEngine {
     })
   }
 
-  // Sends `chunks` as sequence-numbered data blocks in windows, acknowledging a
-  // window before advancing (mod-256 block numbers, REQACK-driven ack, 4KB hard
-  // window cap). Two failures look identical in a progress bar and need
+  // Sends blocks as sequence-numbered data blocks in windows, acknowledging a window before
+  // advancing (mod-256 block numbers, REQACK-driven ack, 4 KB window cap). The window is the
+  // reference's dynamic one, not the configured pipeline: `pipeline + full_acks`, clamped to
+  // [2, floor(4096/block_size)], because a peer running the reference will not agree with a fixed
+  // window. `full_acks` grows while an ACK leaves blocks outstanding and shrinks when an ACK
+  // covers the whole window (stateful.py:388-399); its two log strings are swapped relative to the
+  // branches they sit in, so the behaviour is what has to be reproduced, not the wording. On a
+  // stall this is the branch that makes the reference send *bigger* bursts while the peer keeps
+  // answering with empty ACKs, which is the opposite of what a link that cannot carry a whole
+  // block needs — that is why the operator sets pipeline and block size by hand instead of relying
+  // on the growth. Blocks taken back out of the window go to the head of the queue rather than
+  // being dropped: `BlockQueue.requeue()` appends to the list the worker pops from the end, so a
+  // shrunken window is sent later. Two failures look identical in a progress bar and need
   // different handling — this is the difference a real RF link exposes:
   //   - nothing answers at all -> ask again with the growing backoff, which is
   //     stateful.py's `waiting_for_ack` short-circuit;
@@ -721,118 +1066,178 @@ export class FileTransferEngine {
   // the air: a peer cannot ack what it never received, so a transfer would sit
   // at 0% until the retry cap. The reference re-sends its `outstanding` blocks
   // on each pass, which is what makes a lossy link recover.
-  // `onWindowSent`, if given, fires once a window is fully acked with the
-  // cumulative bytes sent so far in *this* call — used to report real
-  // incremental progress while sending, instead of a single jump to 100%
-  // once the whole (possibly multi-minute, over real RF) send completes.
-  private async sendReliable(
-    state: TransferState,
-    chunks: Uint8Array[],
-    onWindowSent?: (sentBytes: number) => void,
-  ): Promise<void> {
-    const blocks = chunks.map((data) => ({ seq: this.nextSeq(state), data }))
-    // The window is reported in the failure lines as `<pipeline> blocks of <blocksize>`,
-    // because a stalled transfer is diagnosed by comparing this against the peer's own
-    // "Block size"/"Pipeline blocks" settings — the two have to be the same on a real link.
-    const windowSize = this.windowSize()
-    const acked = new Set<number>()
-    let base = 0
-    let sentBytes = 0
+  // Progress advances when a block is *acknowledged* (`stats["sent_size"]` grows inside
+  // `recv_blocks()`), not when it is put on the air, so a report here is a confirmed byte —
+  // which is what a field log needs to tell a slow link from a dead one.
+  private async sendReliable(state: TransferState, blocks: DataBlock[]): Promise<void> {
+    // The reference's outq, in send order. `requeue()` puts a block back at the head of the
+    // queue instead of dropping it, which is how a window that shrank gets sent later.
+    const queue = [...blocks]
+    const outstanding: DataBlock[] = []
 
-    while (base < blocks.length) {
+    // `attempt` counts consecutive unanswered requests and drives the backoff; a reply — even
+    // one that acks nothing — resets it, as the reference does. The reference puts no cap on
+    // retransmission while the peer keeps answering: its worker re-sends the `outstanding` blocks
+    // on every pass, which is what recovers a block lost on the air, and the only bound is
+    // IDLE_TIMEOUT. `answered` counts the answers for reporting; `deadline` is the same bound, so
+    // a link that answers every request but never receives a block ends with a named cause
+    // instead of retransmitting the same block forever.
+    let attempt = 0
+    let answered = 0
+    let reported = false
+    let waitingForAck = false
+    const deadline = Date.now() + this.idleTimeoutMs
+
+    const queueNext = (): void => {
+      const limit = this.windowLimit(state)
+      const count = limit - outstanding.length
+      if (count < 0) {
+        // `queue_next()` requeues the tail to shrink the window; nothing is discarded.
+        for (let i = 0; i < -count; i++) {
+          const block = outstanding.pop()
+          if (!block) break
+          queue.unshift(block)
+        }
+        return
+      }
+      for (let i = 0; i < count; i++) {
+        const block = queue.shift()
+        if (!block) break
+        // `queue_next()` pauses at the mod-256 boundary: it will not put a block 0 in the window
+        // while earlier blocks are still outstanding, because the receiver only resets its
+        // received list on a 0 following a 255 once the whole 0-255 range has been acknowledged.
+        if (block.seq === 0 && outstanding.length > 0) {
+          queue.unshift(block)
+          return
+        }
+        outstanding.push(block)
+      }
+    }
+
+    while (queue.length > 0 || outstanding.length > 0) {
       if (this.isCancelled(state)) {
         throw new Error(`File transfer to ${state.destStation} was cancelled`)
       }
 
-      const windowEnd = Math.min(base + windowSize, blocks.length)
-      const window = blocks.slice(base, windowEnd)
-      this.pendingAcked.delete(state.sessionId)
-
-      // `attempt` counts consecutive unanswered requests and drives the backoff;
-      // a reply — even one that acks nothing — resets it, as the reference does.
-      // The reference puts no cap on retransmission while the peer keeps answering: its
-      // worker re-sends the `outstanding` blocks on every pass, which is what recovers a
-      // block lost on the air, and the only bound is IDLE_TIMEOUT. `resends` counts those
-      // passes for reporting; `deadline` is the same bound, so a link that answers every
-      // request but never receives a block ends with a named cause instead of retransmitting
-      // the same block forever.
-      let attempt = 0
-      let resends = 0
-      let reported = false
-      let waitingForAck = false
-      let sentOnce = false
-      const deadline = Date.now() + this.idleTimeoutMs
-
-      for (;;) {
-        if (this.isCancelled(state)) {
-          throw new Error(`File transfer to ${state.destStation} was cancelled`)
-        }
-
-        const pending = window.filter((b) => !acked.has(b.seq))
-        if (pending.length === 0) break
-
-        if (attempt >= FILE_MAX_RETRIES) {
-          throw new Error(
-            `File transfer to ${state.destStation} failed: no ACK for block(s) ` +
-              `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts ` +
-              `(${this.peerAnswerState(state)}; window ${windowSize} x ${this.blockSize} bytes)`,
-          )
-        }
-        if (Date.now() > deadline) {
-          const cause = resends > 0
-            ? `the peer answered ${resends} time(s) without ever acknowledging the block — ` +
-              'retransmitting the same block cannot recover it if the peer never receives it'
-            : 'the peer stopped answering'
-          throw new Error(
-            `File transfer to ${state.destStation} failed: no progress on block(s) ` +
-              `[${pending.map((b) => b.seq).join(', ')}] for ` +
-              `${Math.round(this.idleTimeoutMs / 1000)}s (${cause}; ` +
-              `what arrived here: ${this.wireObservation(state)}; ` +
-              `we are sending ${windowSize} blocks of ${this.blockSize} bytes — check the peer's Block size)`,
-          )
-        }
-
-        if (waitingForAck) {
-          await this.sendReqAck(state, pending.map((b) => b.seq))
-        } else {
-          for (const block of pending) {
-            await this.sendDataBlock(state, block.seq, block.data)
-          }
-          if (sentOnce) resends++
-          sentOnce = true
-          await this.sendReqAck(state, pending.map((b) => b.seq))
-        }
-
-        const wanted = pending.map((b) => b.seq)
-        const result = await this.waitForAck(
-          state,
-          wanted,
-          Math.max(1, Math.min(deadline - Date.now(), this.minTimeoutMs * (attempt + 1))),
-        )
-        if (result.seqs.size === 0 && !reported) {
-          reported = true
-          this.onNoAck?.(state.sessionId, state.destStation, wanted, result.frameSeen ? 'empty_ack' : 'silent')
-        }
-        state.lastAnswer = result.seqs.size > 0 ? 'acked' : result.frameSeen ? 'empty_ack' : 'silent'
-        for (const s of result.seqs) acked.add(s)
-
-        // stateful.py's accounting: recv_blocks() clears waiting_for_ack and zeros
-        // __attempts on any ACK frame, and send_blocks() acts again only once
-        // is_timeout() elapses. So an answer that acks nothing is not progress: the
-        // block goes out on the next pass, which the paced wait above has already
-        // produced. Silence keeps the counter growing, which is the backoff.
-        if (result.frameSeen) {
-          waitingForAck = false
-          attempt = 0
-        } else {
-          attempt += 1
-          waitingForAck = true
-        }
+      queueNext()
+      if (outstanding.length === 0) {
+        // Nothing in the window: either every block has been acknowledged, or the window was
+        // emptied while the queue still held a block 0 (the boundary pause above). The second case
+        // is the worker's "Short-circuit because we have things to send", and it must not end the
+        // transfer.
+        if (queue.length === 0) break
+        continue
       }
 
-      base = windowEnd
-      sentBytes += window.reduce((sum, b) => sum + b.data.byteLength, 0)
-      onWindowSent?.(sentBytes)
+      const pending = [...outstanding]
+      const pendingWire = pending.reduce((sum, block) => sum + sentWireSize(block.data.byteLength), 0)
+      // The window is reported in the failure lines as `<pipeline> blocks of <blocksize>`, because
+      // a stalled transfer is diagnosed by comparing this against the peer's own "Block
+      // size"/"Pipeline blocks" settings — the two have to be the same on a real link, and this is
+      // the number actually in use, not the configured one.
+      const windowSize = this.windowLimit(state)
+      // One answer per pass, as the reference's worker consumes its inbound queue once per pass.
+      this.pendingAcked.delete(state.sessionId)
+
+      // `_rtt_measure` is reset at the start of a data pass and filled by the answer, so the rate
+      // is measured over a round trip rather than over the request alone.
+      state.rttStart = Date.now()
+      state.rttSize = 0
+
+      if (attempt >= FILE_MAX_RETRIES) {
+        throw new Error(
+          `File transfer to ${state.destStation} failed: no ACK for block(s) ` +
+            `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts ` +
+            `(${this.peerAnswerState(state)}; window ${windowSize} x ${this.blockSize} bytes)`,
+        )
+      }
+      if (Date.now() > deadline) {
+        const cause = answered > 0
+          ? `the peer answered ${answered} time(s) without ever acknowledging the block — ` +
+            'retransmitting the same block cannot recover it if the peer never receives it'
+          : 'the peer stopped answering'
+        throw new Error(
+          `File transfer to ${state.destStation} failed: no progress on block(s) ` +
+            `[${pending.map((b) => b.seq).join(', ')}] for ` +
+            `${Math.round(this.idleTimeoutMs / 1000)}s (${cause}; ` +
+            `what arrived here: ${this.wireObservation(state)}; ` +
+            `we are sending ${windowSize} blocks of ${this.blockSize} bytes ` +
+            `(configured pipeline ${this.pipelineBlocks}) — check the peer's Block size)`,
+        )
+      }
+
+      if (waitingForAck) {
+        // `send_blocks()` short-circuits to only a request while an ack is still outstanding, and
+        // this is the branch that shrinks the window on a stall.
+        await this.sendReqAck(state, pending.map((b) => b.seq))
+        if (state.fullAcks > 0) state.fullAcks = 0
+        else state.fullAcks -= 1
+        attempt += 1
+      } else {
+        for (const block of pending) {
+          // `stats["retries"]` counts blocks put on the air again, not passes.
+          if (block.sent) state.retries += 1
+          block.sent = true
+          await this.sendDataBlock(state, block.seq, block.data)
+        }
+        await this.sendReqAck(state, pending.map((b) => b.seq))
+      }
+
+      const wanted = pending.map((b) => b.seq)
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) continue
+      const result = await this.waitForAck(
+        state,
+        wanted,
+        Math.max(
+          1,
+          Math.min(remaining, Math.min(this.blockAckTimeoutMs, this.windowWaitMs(state, pendingWire, attempt))),
+        ),
+      )
+      this.pendingAcked.delete(state.sessionId)
+      if (result.seqs.size === 0 && !reported) {
+        reported = true
+        this.onNoAck?.(state.sessionId, state.destStation, wanted, result.frameSeen ? 'empty_ack' : 'silent')
+      }
+      if (result.frameSeen) answered += 1
+      state.lastAnswer = result.seqs.size > 0 ? 'acked' : result.frameSeen ? 'empty_ack' : 'silent'
+      this.measureRate(state, result.bytes, pendingWire)
+
+      // Progress advances on acknowledged bytes, and only an answer that names a block in the
+      // window can remove one from it.
+      let ackedNow = 0
+      for (const seq of result.seqs) {
+        const index = outstanding.findIndex((block) => block.seq === seq)
+        if (index < 0) continue
+        ackedNow += outstanding[index]!.data.byteLength
+        outstanding.splice(index, 1)
+      }
+      if (ackedNow > 0) {
+        state.transferred += ackedNow
+        this.reportProgress(state)
+      }
+
+      // stateful.py's accounting: recv_blocks() clears waiting_for_ack and zeros
+      // __attempts on any ACK frame, and send_blocks() acts again only once
+      // is_timeout() elapses. So an answer that acks nothing is not progress: the
+      // block goes out on the next pass, which the paced wait above has already
+      // produced. Silence keeps the counter growing, which is the backoff.
+      if (result.frameSeen) {
+        waitingForAck = false
+        attempt = 0
+        // `__full_acks` moves with whether this answer left anything outstanding: an ACK that
+        // still has blocks in the window grows the window, an ACK that covered it shrinks it.
+        if (outstanding.length > 0) {
+          if (state.fullAcks >= 0) state.fullAcks += 1
+          else state.fullAcks = 0
+        } else {
+          if (state.fullAcks > 0) state.fullAcks = 0
+          else state.fullAcks -= 1
+        }
+      } else {
+        attempt += 1
+        waitingForAck = true
+      }
     }
   }
 
@@ -854,26 +1259,15 @@ export class FileTransferEngine {
     onSessionId?.(sessionId, compressed.byteLength)
     console.log('[sendFile] compressed', { originalSize: data.byteLength, compressedSize: compressed.byteLength })
 
-    const state: TransferState = {
+    const state = this.makeState({
       sessionId,
       destStation: dest,
-      filename,
-      totalSize: compressed.byteLength,
-      originalSize: data.byteLength,
       direction: 'send',
       phase: 'offer-unacked',
-      oseq: 0,
-      chunks: [],
-      decodedData: null,
-      recvList: new Set(),
-      outOfOrder: new Map(),
-      expectedSeq: 0,
-      lastSeq: -1,
-      receivedBytes: 0,
-      framesSeen: 0,
-      undecodable: new Map(),
-      lastAnswer: null,
-    }
+    })
+    state.filename = filename
+    state.originalSize = data.byteLength
+    state.totalSize = compressed.byteLength
     this.activeTransfers.set(sessionId, state)
     // Reported explicitly rather than through setPhase: the state is constructed in this
     // phase, so setPhase would see no change. The caller's row is created before this
@@ -886,8 +1280,17 @@ export class FileTransferEngine {
     new DataView(offer.buffer).setUint32(0, compressed.byteLength, true)
     offer.set(filenameBytes, 4)
 
+    // `total_size = len(data) + len(offer) - offset`: the offer block is part of the counted
+    // transfer, so the sender's percentage moves during the handshake. The receiver's total is the
+    // size field in the offer (the compressed bytes only), which is also what the reference does —
+    // the two totals are deliberately not the same number, and a progress bar that mixed them could
+    // exceed 100%.
+    state.totalSize = compressed.byteLength + offer.byteLength
+
     console.log('[sendFile] sending offer', { sessionId })
-    await this.sendReliable(state, [offer])
+    // The offer is an ordinary data block in the same outq, so it uses the same window, the same
+    // REQACK and the same retransmission as the file's own blocks.
+    await this.sendReliable(state, [{ seq: this.nextSeq(state), data: offer, sent: false }])
     // Reaching here means the peer acknowledged the offer block, so anything
     // still missing is its answer, not the offer. Before this point the two must
     // not be reported as the same state. Going through setPhase keeps the UI row
@@ -925,22 +1328,27 @@ export class FileTransferEngine {
       this.activeTransfers.delete(sessionId)
       throw new Error(`File transfer to ${dest} failed: unexpected response "${text}"`)
     }
+    // A `RESUME` means the peer already holds the compressed prefix up to `offset` in its
+    // `<name>.part`, so the total shrinks to what is still to go. The stream is continuous across
+    // sessions, which is why the peer can inflate it once the rest arrives: a zlib stream is not
+    // decompressable halfway, so the part file is the compressed bytes, not a half-written file.
+    state.totalSize = compressed.byteLength + offer.byteLength - offset
     this.setPhase(state, 'transferring')
 
     const remaining = compressed.slice(offset)
-    const chunks: Uint8Array[] = []
+    const blocks: DataBlock[] = []
     for (let i = 0; i < remaining.length; i += this.blockSize) {
-      chunks.push(remaining.slice(i, i + this.blockSize))
+      blocks.push({ seq: this.nextSeq(state), data: remaining.slice(i, i + this.blockSize), sent: false })
     }
-    console.log('[sendFile] starting data transfer', { chunks: chunks.length, sessionId })
+    console.log('[sendFile] starting data transfer', { blocks: blocks.length, sessionId })
 
-    await this.sendReliable(state, chunks, (sentBytes) => {
-      this.onProgress?.(filename, Math.min(offset + sentBytes, compressed.byteLength), compressed.byteLength, sessionId)
-    })
+    await this.sendReliable(state, blocks)
 
     this.setPhase(state, 'complete')
     console.log('[sendFile] data transfer complete', { sessionId })
-    this.onProgress?.(filename, compressed.byteLength, compressed.byteLength, sessionId)
+    // Reported through reportProgress so the last line carries the same fields the peer's own
+    // progress line has: bytes/s since the transfer started and the blocks put on the air again.
+    this.reportProgress(state)
     await this.sessionManager.endSession(sessionId)
 
     return sessionId
@@ -956,7 +1364,19 @@ export class FileTransferEngine {
     // auto-acks every offer immediately without user interaction.
     if (!state || (state.phase !== 'awaiting-offer' && state.phase !== 'awaiting-accept')) return
 
-    const answer = new TextEncoder().encode('OK')
+    // `file.py`'s recv_file(): a `<name>.part` left by an earlier session is the offset, and the
+    // answer becomes `RESUME:<offset>` instead of "OK". The prefix has to be put in `chunks` as
+    // well, because the blocks that follow are appended to it and the stream is inflated once at
+    // the end — a zlib stream is not decompressable from the middle, so the part file is the
+    // compressed prefix, not a half-written file. This is the only mechanism that can finish a
+    // file on a link that carries ~120 bytes per attempt: no single session holds the whole stream.
+    const prefix = await this.readPartial(state.filename)
+    if (prefix) {
+      state.chunks.push(prefix)
+      state.receivedBytes = prefix.byteLength
+      state.resumedFrom = prefix.byteLength
+    }
+    const answer = new TextEncoder().encode(prefix ? `RESUME:${prefix.byteLength}` : 'OK')
     // The reference numbers the receiver's answer as block 0 — the same number its own
     // offer block would have had, because each side counts its own blocks from 0. It has
     // to be captured before nextSeq() advances the counter, or the answer would go out as
@@ -993,13 +1413,20 @@ export class FileTransferEngine {
   // on the air. Without a deadline the transfer just closes with no cause — which is what
   // a field test sees as a row stuck at 0% and cannot explain.
   private async awaitFirstBlock(state: TransferState, answerSeq: number, answer: Uint8Array): Promise<void> {
-    const deadline = Date.now() + this.idleTimeoutMs
+    // IDLE_TIMEOUT is one bound for the whole receive phase, not only for the first block: the
+    // worker's `event.wait(self.IDLE_TIMEOUT)` is woken by any activity and armed again from that
+    // moment, so a stall before the first block and a stall after three of them are the same fault.
+    // A watchdog that stops at the first block is what leaves a partially received download with no
+    // cause in the log, and the prefix the peer already holds is never written.
+    let idleDeadline = Date.now() + this.idleTimeoutMs
     // The cause names what the wire actually did during the wait, not what a timeout would
     // imply: "the peer stopped answering" is only true when nothing answered, and on the real
     // link the peer kept answering while its data blocks arrived undecodable — a completely
     // different fault, with a different fix.
     const idleReason = (cause: string) =>
-      `no data block from ${state.destStation} within ${Math.round(this.idleTimeoutMs / 1000)}s of our answer ` +
+      `no data block from ${state.destStation} within ${Math.round(this.idleTimeoutMs / 1000)}s of ${
+        state.receivedBytes === 0 ? 'our answer' : 'the last activity here'
+      } ` +
       `(${cause}; what arrived here: ${this.wireObservation(state)}; ` +
       `we read blocks of ${this.blockSize} bytes, so the peer has to be configured with the same value)`
     const stop = (reason: string) => {
@@ -1014,14 +1441,22 @@ export class FileTransferEngine {
     // and silence grows, producing the 4s/8s/12s schedule.
     let attempt = 0
     let waitingForAck = true
+    let answerAcked = false
 
-    while (!this.isCancelled(state) && state.phase === 'awaiting-block') {
-      const remaining = deadline - Date.now()
+    // 'transferring' is included because the watchdog has to outlive the first block: the phase
+    // changes when a block arrives, but the worker keeps its idle bound for the rest of the file.
+    const receiving = () => state.phase === 'awaiting-block' || state.phase === 'transferring'
+
+    while (!this.isCancelled(state) && receiving()) {
+      const remaining = idleDeadline - Date.now()
       if (remaining <= 0) {
         stop(idleReason(this.receiveIdleCause(state)))
         return
       }
-      if (attempt >= FILE_MAX_RETRIES) {
+      // `send_blocks()` checks the retry cap only while something is outstanding, and returns
+      // earlier when the queue is empty, so once our answer is acknowledged the cap no longer
+      // applies: what ends the session is the idle bound, not a counter.
+      if (!answerAcked && attempt >= FILE_MAX_RETRIES) {
         stop(
           `no ACK for our answer block from ${state.destStation} after ${FILE_MAX_RETRIES} requests ` +
             `(${this.peerAnswerState(state)})`,
@@ -1029,31 +1464,46 @@ export class FileTransferEngine {
         return
       }
 
-      if (waitingForAck) {
-        await this.sendReqAck(state, [answerSeq])
-      } else {
-        await this.sendDataBlock(state, answerSeq, answer)
+      // Once our answer is acknowledged nothing is outstanding, so the worker's pass sends nothing
+      // and sits on its idle timeout. Re-requesting on every reply would turn this into a spin loop
+      // against a peer that answers each request immediately.
+      if (!answerAcked) {
+        if (waitingForAck) {
+          await this.sendReqAck(state, [answerSeq])
+        } else {
+          await this.sendDataBlock(state, answerSeq, answer)
+          await this.sendReqAck(state, [answerSeq])
+          // `send_blocks()` asks for the ack of what it just put on the air and sets
+          // `waiting_for_ack` in the same pass (stateful.py:313-314). So a pass that gets no answer
+          // re-requests instead of re-sending: the block goes back on the air only after an ACK
+          // frame has arrived, which is what `stateful.py:277` ("Didn't get last ack, asking again")
+          // and `recv_blocks()` clearing the flag (stateful.py:373) together produce.
+          waitingForAck = true
+        }
       }
 
       const activity = await this.waitForActivity(
         state.sessionId,
         answerSeq,
-        Math.min(remaining, this.minTimeoutMs * (attempt + 1)),
+        answerAcked ? remaining : Math.min(remaining, this.minTimeoutMs * (attempt + 1)),
       )
-      if (this.isCancelled(state) || state.phase !== 'awaiting-block') return
-      // A data block means the transfer is moving; deliverInOrder owns the phase from here.
-      if (activity.kind === 'data') return
+      if (this.isCancelled(state) || !receiving()) return
+
+      // The bound is armed again only when something actually happened. A pass whose wait simply
+      // elapsed is `event.wait(IDLE_TIMEOUT)` returning with the event unset, which is the worker's
+      // "Session timed out!" branch — re-arming the deadline on our own timeout is what makes the
+      // watchdog never fire on a silent link.
+      if (activity.kind !== 'nothing') idleDeadline = Date.now() + this.idleTimeoutMs
+
+      // A data block is progress, not an answer: `deliverInOrder` owns the bytes and the phase from
+      // here, and the only thing this loop still does is keep the idle bound alive.
+      if (activity.kind === 'data') continue
 
       if (activity.acked.has(answerSeq)) {
-        // Nothing is outstanding any more, so the reference's worker would simply sit on
-        // its idle timeout here. Re-requesting on every reply would turn this into a spin
-        // loop against a peer that answers each request immediately, so the only thing
-        // left is one long wait for the first block.
-        const settled = await this.waitForActivity(state.sessionId, answerSeq, deadline - Date.now())
-        if (this.isCancelled(state) || state.phase !== 'awaiting-block') return
-        if (settled.kind === 'data') return
-        stop(idleReason('the answer was acked'))
-        return
+        answerAcked = true
+        attempt = 0
+        waitingForAck = false
+        continue
       }
 
       if (activity.kind === 'ack') {
@@ -1084,7 +1534,9 @@ export class FileTransferEngine {
     const ackWaiter = this.ackWaiters.get(sessionId)
     if (ackWaiter) {
       this.ackWaiters.delete(sessionId)
-      ackWaiter({ seqs: new Set(), frameSeen: false }, true)
+      // A cancelled transfer must wake the wait with the same shape a real answer has, or a caller
+      // reading `result.bytes` for the rate measurement gets undefined.
+      ackWaiter({ seqs: new Set(), frameSeen: false, bytes: 0 }, true)
     }
     const dataWaiter = this.dataWaiters.get(sessionId)
     if (dataWaiter) {

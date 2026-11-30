@@ -235,6 +235,7 @@ describe('RPC file list + pull end-to-end', () => {
     stationB.rpc.setFileProvider(
       makeFileProvider([{ name: 'old.log', info: '1 B', data: new Uint8Array([1]) }]),
     )
+    stationB.rpc.setDeleteAllowList(() => 'W2GGG')
     stationB.rpc.setDeletePassword(() => 'secret')
 
     const before = await stationA.rpc.listFiles('W2HHH')
@@ -253,6 +254,7 @@ describe('RPC file list + pull end-to-end', () => {
     link(stationA, stationB)
 
     stationB.rpc.setFileProvider(makeFileProvider([]))
+    stationB.rpc.setDeleteAllowList(() => 'W2III')
     stationB.rpc.setDeletePassword(() => 'secret')
 
     const result = await stationA.rpc.deleteFile('W2JJJ', 'missing.bin', 'secret')
@@ -268,9 +270,44 @@ describe('RPC file list + pull end-to-end', () => {
       makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
     )
     // No setDeletePassword() call — matches the "blank disables remote delete" default.
+    stationB.rpc.setDeleteAllowList(() => 'W2KKK')
 
     const result = await stationA.rpc.deleteFile('W2LLL', 'keep.me', 'anything')
     expect(result).toEqual({ ok: false, message: 'Incorrect password' })
+  }, 10000)
+
+  // The order `rpc_file_delete()` uses is the answer a real peer sees: `delete_from` first, then
+  // the password. A station off the list is refused even with the right password, and the shipped
+  // default is an empty list, which matches no callsign at all. Enforcing only the password would
+  // accept requests a real D-RATS installation refuses.
+  it('refuses a remote delete from a station that is not on the allow list', async () => {
+    const stationA = makeLinkedStation('W2PPP')
+    const stationB = makeLinkedStation('W2QQQ')
+    link(stationA, stationB)
+
+    stationB.rpc.setFileProvider(
+      makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
+    )
+    stationB.rpc.setDeleteAllowList(() => 'w2rrr, W2SSS')
+    stationB.rpc.setDeletePassword(() => 'secret')
+
+    const result = await stationA.rpc.deleteFile('W2QQQ', 'keep.me', 'secret')
+    expect(result).toEqual({ ok: false, message: 'Access denied for W2PPP' })
+  }, 10000)
+
+  it('denies every remote delete when the allow list is left blank, as the reference default does', async () => {
+    const stationA = makeLinkedStation('W2TTT')
+    const stationB = makeLinkedStation('W2UUU')
+    link(stationA, stationB)
+
+    stationB.rpc.setFileProvider(
+      makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
+    )
+    // No setDeleteAllowList() call — `"".upper().split(",")` is `[""]`, so no callsign is on it.
+    stationB.rpc.setDeletePassword(() => 'secret')
+
+    const result = await stationA.rpc.deleteFile('W2UUU', 'keep.me', 'secret')
+    expect(result).toEqual({ ok: false, message: 'Access denied for W2TTT' })
   }, 10000)
 
   it('rejects a remote delete with the wrong password', async () => {
@@ -281,10 +318,28 @@ describe('RPC file list + pull end-to-end', () => {
     stationB.rpc.setFileProvider(
       makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
     )
+    stationB.rpc.setDeleteAllowList(() => 'W2MMM')
     stationB.rpc.setDeletePassword(() => 'secret')
 
     const result = await stationA.rpc.deleteFile('W2NNN', 'keep.me', 'wrong')
     expect(result).toEqual({ ok: false, message: 'Incorrect password' })
+  }, 10000)
+
+  // The reference checks the name before the filesystem: a peer-supplied name is not a path, and
+  // a garbled offer block can produce one with a slash.
+  it('refuses a delete for a name containing a slash', async () => {
+    const stationA = makeLinkedStation('W2VVV')
+    const stationB = makeLinkedStation('W2WWW')
+    link(stationA, stationB)
+
+    stationB.rpc.setFileProvider(
+      makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
+    )
+    stationB.rpc.setDeleteAllowList(() => 'W2VVV')
+    stationB.rpc.setDeletePassword(() => 'secret')
+
+    const result = await stationA.rpc.deleteFile('W2WWW', '../keep.me', 'secret')
+    expect(result).toEqual({ ok: false, message: 'Access denied (file contains slash)' })
   }, 10000)
 })
 

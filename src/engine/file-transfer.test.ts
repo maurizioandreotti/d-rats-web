@@ -7,8 +7,13 @@ import {
   clampBlocksize,
   clampPipelineBlocks,
   windowBlocksFor,
+  windowLimitFor,
+  windowWaitMsFor,
+  FILE_ACK_TIMEOUT_FLOOR_MS,
+  RATE_MEASURE_MIN_BYTES,
+  type PartialFileStore,
 } from './file'
-import { SESSION_CONTROL } from './ddt2'
+import { SESSION_CONTROL, deflate } from './ddt2'
 import type { DDT2Frame } from '../types'
 
 // Wires two independent SessionManager/FileTransferEngine pairs together as if
@@ -432,7 +437,16 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
   it('retransmits a block lost on the air once per backoff, not once per answer', async () => {
     const stationA = makeLinkedStation('W1LLL')
     const stationB = makeLinkedStation('W1MMM')
-    stationA.fileTransfer.setHandshakeTiming({ minTimeoutMs: 100, idleTimeoutMs: 600 })
+    // `is_timeout()` has a 12 s floor for the first wait on a window, so a test that wants to
+    // see several passes inside a short idle window has to lower the floor and the rate estimate:
+    // with the real values a single pass is all that can happen in 600 ms, which is the correct
+    // behaviour on a real link, not a bug.
+    stationA.fileTransfer.setHandshakeTiming({
+      minTimeoutMs: 100,
+      idleTimeoutMs: 600,
+      timeoutFloorMs: 100,
+      minRateBps: 100000,
+    })
 
     const failures: string[] = []
     stationA.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
@@ -584,4 +598,384 @@ describe('block-size clamping (the reference config UI ranges)', () => {
     expect(windowBlocksFor(1024, 8)).toBe(4)
     expect(windowBlocksFor(4096, 32)).toBe(2)
   })
+})
+
+// stateful.py's `is_timeout()` is not a fixed number, and a single timeout constant cannot
+// express both branches. The first wait for a window is an estimate from the rate measured over
+// the round trip, with a 12 s floor; only after a request has gone unanswered does the schedule
+// become `4 + attempts*4` seconds. The field log is the two branches read against each other:
+// 2026-11-29 the peer kept answering, so the reference never left the floor branch and every
+// pass was measured against the worst-case rate.
+describe('the first wait for a window is the rate estimate, not the base timeout', () => {
+  it('uses the 12 s floor until a window big enough to measure arrives, then the backoff', () => {
+    const base = { floorMs: FILE_ACK_TIMEOUT_FLOOR_MS, minTimeoutMs: 4000, minRateBps: 80 }
+
+    // A REQACK-sized window: the estimate is far below the floor, so the floor is what applies.
+    // The reference labels its fallback "bps" but divides bytes by seconds, so the fallback is
+    // 80 bytes/s; reading the label literally would make every wait 8x longer than the peer's.
+    expect(windowWaitMsFor({ ...base, pendingWire: 60, rateBps: 0, attempt: 0 })).toBe(12000)
+
+    // The same window once the estimate matters: 3200 bytes at 80 B/s is 40 s.
+    expect(windowWaitMsFor({ ...base, pendingWire: 3200, rateBps: 0, attempt: 0 })).toBe(60000)
+
+    // A measured rate replaces the fallback, but never below the floor.
+    expect(windowWaitMsFor({ ...base, pendingWire: 4000, rateBps: 400, attempt: 0 })).toBe(15000)
+    expect(windowWaitMsFor({ ...base, pendingWire: 1000, rateBps: 400, attempt: 0 })).toBe(12000)
+
+    // From the second pass on it is the per-attempt schedule, whatever the rate is.
+    expect(windowWaitMsFor({ ...base, pendingWire: 4000, rateBps: 400, attempt: 1 })).toBe(8000)
+    expect(windowWaitMsFor({ ...base, pendingWire: 4000, rateBps: 400, attempt: 2 })).toBe(12000)
+
+    // Only a round trip bigger than this changes the estimate, which is why the small frames
+    // that arrived on the field link never shortened the peer's waits.
+    expect(RATE_MEASURE_MIN_BYTES).toBe(300)
+  })
+})
+
+// `queue_next()` is `out_limit + __full_acks`, clamped to [2, floor(4096/block_size)]. A fixed
+// window cannot reproduce it, and a peer running the reference will not agree with one: the
+// counter moves with whether an answer left blocks outstanding, not with the configured number.
+describe('the dynamic window (__full_acks)', () => {
+  it('applies the dynamic part and the reference clamps', () => {
+    expect(windowLimitFor(512, 4, 0)).toBe(4)
+    expect(windowLimitFor(512, 4, 3)).toBe(7)    // grown by answers that left blocks outstanding
+    expect(windowLimitFor(512, 4, -2)).toBe(2)   // shrunk, never below the floor of 2
+    expect(windowLimitFor(128, 1, 40)).toBe(32)  // the 4 KB hard limit at a small block size
+  })
+
+  // Two stations with a link that can be told which blocks arrive. `deliverData` false means the
+  // peer receives the requests but no block, so every answer it can send acks nothing — the branch
+  // that grows the window. Muting it afterwards is the branch that shrinks it, because a request
+  // that has to be asked again takes the counter negative.
+  async function runWindowTest(opts: {
+    callsigns: [string, string]
+    deliverData: boolean
+    silenceAfterPasses: number | null
+    unsilenceAfterPasses: number | null
+    idleTimeoutMs: number
+    partialStore: PartialFileStore | null
+  }) {
+    const stationA = makeLinkedStation(opts.callsigns[0])
+    const stationB = makeLinkedStation(opts.callsigns[1])
+    stationA.fileTransfer.setBlockParams({ blockSizeBytes: 128, pipelineBlocks: 2 })
+    const fast = {
+      minTimeoutMs: 40,
+      idleTimeoutMs: opts.idleTimeoutMs,
+      timeoutFloorMs: 40,
+      minRateBps: 100000,
+    }
+    stationA.fileTransfer.setHandshakeTiming(fast)
+    stationB.fileTransfer.setHandshakeTiming(fast)
+    if (opts.partialStore) stationB.fileTransfer.setPartialStore(opts.partialStore)
+
+    // `send_blocks()`'s `toack` is the window for the pass it is sending, and the REQACK payload is
+    // exactly those block numbers — so the window in use on each pass is readable from the request
+    // itself. Measuring the blocks put on the air instead gives the sums of the windows (2, 4, 7, 11)
+    // and misses a pass that only re-asked for an ack, which is the branch that shrinks the window.
+    const passSizes: number[] = []
+    const passSeqs: number[][] = []
+    const receivedByPeer: number[] = []
+    const peerSessionIds: number[] = []
+    // Two different kinds of loss, because they move the window in opposite directions: a request
+    // that arrives but a block that does not (the peer can only answer with an ACK that acks
+    // nothing), and a peer that receives nothing at all (nothing answers).
+    let silent = false
+    let dataDelivered = opts.deliverData
+
+    const deliver = async (frame: DDT2Frame) => {
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    }
+
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+
+      if (frame.header.type === 4 && frame.header.seq !== 0) {
+        if (!silent && dataDelivered) {
+          receivedByPeer.push(frame.header.seq)
+          await deliver(frame)
+        }
+        return
+      }
+
+      if (frame.header.type === 5) {
+        passSizes.push(frame.data.length)
+        passSeqs.push(Array.from(frame.data))
+        if (opts.silenceAfterPasses !== null && passSizes.length >= opts.silenceAfterPasses) silent = true
+        if (opts.unsilenceAfterPasses !== null && passSizes.length >= opts.unsilenceAfterPasses) {
+          silent = false
+          dataDelivered = true
+        }
+      }
+
+      if (silent) return
+      await deliver(frame)
+    })
+
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationA.sessionMgr.getStation()) return
+      await stationA.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationA.fileTransfer.handleIncoming(frame)
+    })
+
+    stationB.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      peerSessionIds.push(sessionId)
+    })
+
+    return { stationA, stationB, passSizes, passSeqs, receivedByPeer, peerSessionIds }
+  }
+
+  it('grows past the configured pipeline while the peer keeps answering without taking blocks', async () => {
+    const t = await runWindowTest({
+      callsigns: ['W1WG1', 'W1WG2'],
+      deliverData: false,
+      silenceAfterPasses: null,
+      unsilenceAfterPasses: null,
+      idleTimeoutMs: 1500,
+      partialStore: null,
+    })
+
+    const original = new Uint8Array(2000)
+    crypto.getRandomValues(original)
+    // The transfer cannot finish here: the peer answers every request and receives no block, so it
+    // can only ever ack nothing. It ends on the idle bound, which is the point — the growth happened
+    // while that was going on.
+    await t.stationA.fileTransfer.sendFile('grow.bin', original, 'W1WG2').catch(() => {})
+
+    expect(t.passSizes.length).toBeGreaterThan(5)
+    // Measured per pass, as `send_blocks()` measures them. The first request can only be the offer,
+    // because `queue_next()` fills the window from what `write()` has enqueued and the offer is the
+    // only block in the queue at that moment; the file's blocks enter it after the handshake. The
+    // offer's own ACK covers the whole window and takes `__full_acks` to -1, so the next pass is the
+    // floor of 2 rather than pipeline 2 + growth, and the growth (+1 per answering pass) starts
+    // after that.
+    expect(t.passSizes.slice(0, 6)).toEqual([1, 2, 2, 3, 4, 5])
+  }, 20000)
+
+  it('shrinks below what is outstanding and keeps the taken-back blocks in the queue', async () => {
+    const t = await runWindowTest({
+      callsigns: ['W1WR1', 'W1WR2'],
+      deliverData: false,
+      silenceAfterPasses: 4,
+      unsilenceAfterPasses: 8,
+      idleTimeoutMs: 4000,
+      partialStore: null,
+    })
+
+    const original = new Uint8Array(2000)
+    crypto.getRandomValues(original)
+    await t.stationA.fileTransfer.sendFile('requeue.bin', original, 'W1WR2')
+
+    // Measured per pass, as the reference measures them: the first request is the offer alone
+    // (`queue_next()` can only take what `write()` has enqueued), then the floor of 2 because the
+    // offer's ack leaves `__full_acks` at -1, then +1 per answering pass — 2, 2, 3 before the peer
+    // stops answering.
+    expect(t.passSizes.slice(0, 4)).toEqual([1, 2, 2, 3])
+    // The request that goes unanswered is the pass that shrinks the window, and `send_blocks()` sends
+    // `send_reqack(self.waiting_for_ack)` before `__full_acks` is taken negative — so the re-ask still
+    // carries the window it last asked for and the shrink shows up on the pass after it. A version that
+    // shrank the request itself would look tidier and would not match what the reference puts on the
+    // wire.
+    expect(t.passSizes[3]).toBe(3)
+    expect(t.passSizes[4]).toBe(3)
+    expect(t.passSizes.slice(5, 8)).toEqual([2, 2, 2])
+
+    // The window is smaller than the blocks already put on the air, so blocks were taken out of it.
+    // `BlockQueue.requeue()` puts them back at the head instead of dropping them, which is only
+    // visible at the end: the head of the window during the shrink is the earliest block, and the
+    // taken-back tail is put on the air later — a version that dropped them could never finish.
+    const headDuringShrink = t.passSeqs[5]!
+    expect(headDuringShrink.length).toBe(2)
+    const dataBlocks = new Set(t.passSeqs.slice(1).flat())
+    expect(Math.min(...dataBlocks)).toBe(headDuringShrink[0]!)
+    expect(dataBlocks.size).toBeGreaterThan(8)
+    expect(new Set(t.receivedByPeer).size).toBe(dataBlocks.size)
+    expect(t.peerSessionIds.length).toBe(1)
+    expect(t.stationB.fileTransfer.getCompletedData(t.peerSessionIds[0]!)).toEqual(original)
+  }, 20000)
+})
+
+// `<name>.part` is the compressed prefix a stalled download leaves behind. It has to be a byte slice
+// of the same zlib stream, not a half-written file, because the stream can only be inflated once at
+// the end — that is what makes a resume possible at all. On the field link, which carried ~120 bytes
+// per attempt, no single session holds a whole file, so this is the only path that can finish one:
+// the next session for the same name answers `RESUME:<offset>` and the sender streams the tail only.
+describe('a resumed download (.part)', () => {
+  function memoryStore() {
+    const files = new Map<string, Uint8Array>()
+    const store: PartialFileStore = {
+      read: async (key) => files.get(key) ?? null,
+      write: async (key, data) => {
+        files.set(key, data)
+      },
+      remove: async (key) => {
+        files.delete(key)
+      },
+    }
+    return { files, store }
+  }
+
+  const fast = { minTimeoutMs: 40, idleTimeoutMs: 1500, timeoutFloorMs: 40, minRateBps: 100000 }
+
+  it('answers RESUME:<offset>, streams only the missing bytes, and clears the part file at the end', async () => {
+    const stationA = makeLinkedStation('W1RV1')
+    const stationB = makeLinkedStation('W1RV2')
+    stationA.fileTransfer.setBlockParams({ blockSizeBytes: 128, pipelineBlocks: 2 })
+    stationA.fileTransfer.setHandshakeTiming(fast)
+    stationB.fileTransfer.setHandshakeTiming(fast)
+
+    const { files, store } = memoryStore()
+    stationB.fileTransfer.setPartialStore(store)
+
+    const answers: string[] = []
+    const blocksPutOnAir: number[] = []
+    let peerSessionId: number | null = null
+    stationB.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      peerSessionId = sessionId
+    })
+
+    link(stationA, stationB, (from, frame) => {
+      if (frame.header.sessionId === SESSION_CONTROL) return
+      // The receiver's answer is an ordinary data block numbered 0; the sender's blocks are numbered
+      // from 1 because its offer took block 0.
+      if (from === stationB && frame.header.type === 4) answers.push(new TextDecoder().decode(frame.data))
+      if (from === stationA && frame.header.type === 4 && frame.header.seq !== 0) {
+        blocksPutOnAir.push(frame.data.byteLength)
+      }
+    })
+
+    const original = new Uint8Array(2000)
+    crypto.getRandomValues(original)
+    const compressed = await deflate(original)
+    const prefix = compressed.slice(0, 700)
+    files.set('resume.bin.part', prefix)
+
+    await stationA.fileTransfer.sendFile('resume.bin', original, 'W1RV2')
+
+    expect(answers).toEqual([`RESUME:${prefix.byteLength}`])
+    // The prefix the peer already holds is not put on the air again: only the tail is, which is the
+    // whole point of the mechanism on a link that cannot carry a file in one session.
+    expect(blocksPutOnAir.reduce((sum, n) => sum + n, 0)).toBe(compressed.byteLength - prefix.byteLength)
+    // The prefix and the tail together are the stream the sender compressed, so it inflates to the file.
+    expect(peerSessionId).not.toBeNull()
+    expect(stationB.fileTransfer.getCompletedData(peerSessionId!)).toEqual(original)
+    // `recv_file()` removes the part file after a successful write: a leftover prefix would make the
+    // next session answer RESUME with an offset the peer cannot match, and the file would be written
+    // with a duplicated head.
+    expect(files.has('resume.bin.part')).toBe(false)
+  }, 20000)
+
+  // The two-session case, which is the field shape: a link that answers but cannot carry the whole
+  // stream. Session 1 leaves its prefix behind, session 2 finishes the file from it. A version that
+  // always answers "OK" — as this engine did before `acceptOffer()` could read the part store — could
+  // not finish the file here, because the second session would start from 0 and get the same blocks.
+  it('finishes a file across two sessions when the first one stalls', async () => {
+    const stationA = makeLinkedStation('W1RX1')
+    const stationB = makeLinkedStation('W1RX2')
+    stationA.fileTransfer.setBlockParams({ blockSizeBytes: 128, pipelineBlocks: 2 })
+    stationA.fileTransfer.setHandshakeTiming({ ...fast, idleTimeoutMs: 800 })
+    stationB.fileTransfer.setHandshakeTiming({ ...fast, idleTimeoutMs: 800 })
+
+    const { files, store } = memoryStore()
+    stationB.fileTransfer.setPartialStore(store)
+
+    const answers: string[] = []
+    const peerSessionIds: number[] = []
+    stationB.fileTransfer.setOnOffer((_filename, _size, sessionId) => {
+      peerSessionIds.push(sessionId)
+    })
+
+    let deliveredDataBlocks = 0
+    // The receiver's watchdog is a detached task, so its failure is not something a caller can catch:
+    // the test has to wait for the callback to fire before reading the part file it left behind.
+    const firstFailure = new Promise<string>((resolve) => {
+      stationB.fileTransfer.setOnFailure((_sessionId, _dest, reason) => resolve(reason))
+    })
+
+    // Session 1 is the field shape: the peer gets the offer and three blocks, then nothing reaches it,
+    // so it keeps what it has and its watchdog fires. Session 2 is the same file on a link that
+    // carries the blocks again, and it starts from the prefix instead of from 0.
+    let session = 1
+    const deliver = async (frame: DDT2Frame) => {
+      await stationB.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationB.fileTransfer.handleIncoming(frame)
+    }
+
+    stationA.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationB.sessionMgr.getStation()) return
+
+      if (session === 1) {
+        // The control-channel frames have to reach the peer: without the negotiation the peer has
+        // no session to answer for, so there is no receive-side watchdog to fire and no prefix to
+        // leave behind — the test would hang instead of producing a cause.
+        if (frame.header.sessionId === SESSION_CONTROL) {
+          await deliver(frame)
+          return
+        }
+
+        // The small request frames are what the reference's receiver answers with an ACK
+        // (`recv_blocks()` acks only in answer to a REQACK), so the link has to carry them: the
+        // peer can acknowledge the offer only because it was asked to. This is also the field
+        // shape — the link delivered the ~10-byte REQACKs while the data block never arrived whole.
+        if (frame.header.type === 5) {
+          await deliver(frame)
+          return
+        }
+
+        const isBlock = frame.header.type === 4
+        const isOffer = isBlock && frame.header.seq === 0
+        if (isBlock && (isOffer || deliveredDataBlocks < 3)) {
+          if (!isOffer) deliveredDataBlocks += 1
+          await deliver(frame)
+        }
+        // Data blocks past the third do not reach the peer, so it keeps what it has and its
+        // watchdog fires; the sender keeps asking for an ack that can never come.
+        return
+      }
+
+      await deliver(frame)
+    })
+
+    stationB.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== stationA.sessionMgr.getStation()) return
+      if (frame.header.type === 4 && frame.header.seq === 0) answers.push(new TextDecoder().decode(frame.data))
+      await stationA.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await stationA.fileTransfer.handleIncoming(frame)
+    })
+
+    const original = new Uint8Array(2000)
+    crypto.getRandomValues(original)
+    const compressed = await deflate(original)
+
+    await stationA.fileTransfer.sendFile('cross.bin', original, 'W1RX2').catch(() => {})
+    const reason = await firstFailure
+    // The cause is read-side wording, not a send-side timeout: the peer answered, then nothing arrived.
+    // With part of the stream already in hand, the line has to say how much arrived before it stopped,
+    // because that is what makes the next session's RESUME possible.
+    expect(reason).toContain('no data block from W1RX1')
+    expect(reason).toContain('the link carried 3 block(s)')
+    expect(reason).toContain('kept as the part file')
+    expect(answers.length).toBe(1)
+
+    // `recv_file()` writes the prefix on a session that ends incomplete, which is the state the next
+    // session reads. `persistPartial()` is fired from a detached task, so the write has to be awaited
+    // rather than assumed.
+    await vi.waitFor(() => expect(files.has('cross.bin.part')).toBe(true))
+    const saved = files.get('cross.bin.part')!
+    expect(saved.byteLength).toBe(deliveredDataBlocks * 128)
+    expect(saved).toEqual(compressed.slice(0, saved.byteLength))
+
+    // Session 2: the same name, the link now carries the blocks. The answer is the offset the first
+    // session left behind, and the completed file is the whole stream — prefix plus the tail.
+    session = 2
+    await stationA.fileTransfer.sendFile('cross.bin', original, 'W1RX2')
+
+    expect(answers.length).toBe(2)
+    expect(answers[0]).toBe('OK')
+    expect(answers[1]).toBe(`RESUME:${saved.byteLength}`)
+    expect(peerSessionIds.length).toBe(2)
+    expect(stationB.fileTransfer.getCompletedData(peerSessionIds[1]!)).toEqual(original)
+    // A completed download clears the part file, so a third session for the same name starts at 0.
+    expect(files.has('cross.bin.part')).toBe(false)
+  }, 30000)
 })

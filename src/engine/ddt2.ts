@@ -1,5 +1,5 @@
 import { computeCrc } from './crc'
-import { yencode, ydecode } from './yencode'
+import { illegalYencPositions, yencode, ydecode } from './yencode'
 import type { DecodeFailure } from './decode-failure'
 import type { DDT2Frame } from '../types'
 
@@ -32,7 +32,9 @@ function trimCallsign(bytes: Uint8Array): string {
   return decoder.decode(cleaned)
 }
 
-async function drain(readable: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+async function drain(
+  readable: ReadableStream<Uint8Array>,
+): Promise<Uint8Array> {
   const reader = readable.getReader()
   const chunks: Uint8Array[] = []
   while (true) {
@@ -107,7 +109,9 @@ export async function encodeFrame(
   const raw = concat(headerBase, data)
 
   const encoded = yencode(raw)
-  const result = new Uint8Array(ENCODED_HEADER.length + encoded.length + ENCODED_TRAILER.length)
+  const result = new Uint8Array(
+    ENCODED_HEADER.length + encoded.length + ENCODED_TRAILER.length,
+  )
   result.set(ENCODED_HEADER, 0)
   result.set(encoded, ENCODED_HEADER.length)
   result.set(ENCODED_TRAILER, ENCODED_HEADER.length + encoded.length)
@@ -121,20 +125,60 @@ export interface DecodeAttempt {
   failure: DecodeFailure | null
 }
 
-export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt> {
-  const sobIndex = findSequence(wireData, ENCODED_HEADER)
-  if (sobIndex === -1) return { frame: null, failure: { reason: 'short-header' } }
+function withYencCheck(
+  failure: DecodeFailure,
+  span: Uint8Array,
+): DecodeFailure {
+  const positions = illegalYencPositions(span)
+  return positions.length
+    ? { ...failure, illegalYenc: positions.length }
+    : failure
+}
 
-  const eobIndex = findSequence(wireData, ENCODED_TRAILER, sobIndex + ENCODED_HEADER.length)
-  if (eobIndex === -1) return { frame: null, failure: { reason: 'short-header' } }
+export async function decodeAttempt(
+  wireData: Uint8Array,
+): Promise<DecodeAttempt> {
+  const sobIndex = findSequence(wireData, ENCODED_HEADER)
+  // No '[SOB]' means the bytes were never introduced by a frame boundary, so nothing in
+  // them can be a header — this is what the reference's unpack() also refuses
+  // ("Block has no header/trailer"). The transport drops such a span rather than keeping
+  // it, because a span that can never be a frame would otherwise sit in its buffer as
+  // frame data in progress and stop the text paths for the rest of the session.
+  if (sobIndex === -1)
+    return {
+      frame: null,
+      failure: withYencCheck({ reason: 'lost-marker' }, wireData),
+    }
+
+  // A span that has not been closed yet is not handed here by the transport, which waits
+  // for the '[EOB]'; this branch only covers a span called directly.
+  const eobIndex = findSequence(
+    wireData,
+    ENCODED_TRAILER,
+    sobIndex + ENCODED_HEADER.length,
+  )
+  if (eobIndex === -1)
+    return {
+      frame: null,
+      failure: withYencCheck({ reason: 'short-header' }, wireData),
+    }
 
   const payloadStart = sobIndex + ENCODED_HEADER.length
   const encodedPayload = wireData.slice(payloadStart, eobIndex)
+  const fail = (failure: DecodeFailure): DecodeAttempt => ({
+    frame: null,
+    failure: withYencCheck(failure, encodedPayload),
+  })
+
   const decoded = ydecode(encodedPayload)
 
-  if (decoded.length < HEADER_SIZE) return { frame: null, failure: { reason: 'short-header' } }
+  if (decoded.length < HEADER_SIZE) return fail({ reason: 'short-header' })
 
-  const dv = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength)
+  const dv = new DataView(
+    decoded.buffer,
+    decoded.byteOffset,
+    decoded.byteLength,
+  )
   const magic = dv.getUint8(0)
 
   let compressed: boolean
@@ -143,7 +187,7 @@ export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt
   } else if (magic === MAGIC_UNCOMPRESSED) {
     compressed = false
   } else {
-    return { frame: null, failure: { reason: 'magic' } }
+    return fail({ reason: 'magic' })
   }
 
   const seq = dv.getUint16(1, false)
@@ -171,7 +215,7 @@ export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt
   // 'crc' would hide the only readable difference between a bit flip and a
   // truncated frame.
   if (payload.length !== length) {
-    return { frame: null, failure: { reason: 'truncated', header, received: payload.length } }
+    return fail({ reason: 'truncated', header, received: payload.length })
   }
 
   const headerForCrc = new Uint8Array(HEADER_SIZE)
@@ -183,7 +227,12 @@ export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt
   const crcInput = concat(headerForCrc, payload)
   const computedCrc = computeCrc(crcInput)
   if (computedCrc !== checksum) {
-    return { frame: null, failure: { reason: 'crc', header, received: payload.length, computed: computedCrc } }
+    return fail({
+      reason: 'crc',
+      header,
+      received: payload.length,
+      computed: computedCrc,
+    })
   }
 
   let data: Uint8Array
@@ -191,7 +240,7 @@ export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt
     try {
       data = await inflate(payload)
     } catch {
-      return { frame: null, failure: { reason: 'inflate', header, received: payload.length } }
+      return fail({ reason: 'inflate', header, received: payload.length })
     }
   } else {
     data = new Uint8Array(payload) as Uint8Array<ArrayBuffer>
@@ -203,7 +252,9 @@ export async function decodeAttempt(wireData: Uint8Array): Promise<DecodeAttempt
   }
 }
 
-export async function decodeFrame(wireData: Uint8Array): Promise<DDT2Frame | null> {
+export async function decodeFrame(
+  wireData: Uint8Array,
+): Promise<DDT2Frame | null> {
   return (await decodeAttempt(wireData)).frame
 }
 
@@ -214,7 +265,11 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   return result
 }
 
-function findSequence(haystack: Uint8Array, needle: Uint8Array, start = 0): number {
+function findSequence(
+  haystack: Uint8Array,
+  needle: Uint8Array,
+  start = 0,
+): number {
   if (needle.length === 0) return start
   for (let i = start; i <= haystack.length - needle.length; i++) {
     let match = true

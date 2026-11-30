@@ -6,7 +6,10 @@
 // sees, so that fragility is the reference's too: yEnc bans the KISS escapes
 // 0xC0/0xDB, not the marker bytes). 'inflate' means the CRC was right and only
 // the zlib pass failed, which is a different fault from a damaged frame.
-export type DecodeFailureReason = 'magic' | 'short-header' | 'truncated' | 'crc' | 'inflate'
+// 'lost-marker' is a third kind: the span has no '[SOB]' at all, so it was never a
+// frame on any reading. The 2026-11-29 capture had 17 of these in 4180 bytes.
+export type DecodeFailureReason =
+  'magic' | 'lost-marker' | 'short-header' | 'truncated' | 'crc' | 'inflate'
 
 export interface DecodedHeaderInfo {
   magic: number
@@ -28,6 +31,15 @@ export interface DecodeFailure {
   // Only for 'crc': what the reference algorithm computes over the header with
   // the checksum field zeroed plus the payload as it arrived.
   computed?: number
+  // Positions in the span that valid yEnc output cannot contain (see yencode.ts).
+  // More than zero means the bytes that arrived are not the bytes the peer encoded
+  // — a decoder bug cannot produce them.
+  illegalYenc?: number
+  // Written by the transport, not by the decoder: this span's content is the same as
+  // an earlier failed span from some point on. That is what distinguishes twenty
+  // damaged blocks from twenty readings of the same block, and it is why retransmission
+  // cannot recover it — the same part is damaged on every attempt.
+  sameContentAsEarlier?: { attempts: number; tailBytes: number }
 }
 
 export function toHex(bytes: Uint8Array): string {
@@ -55,16 +67,21 @@ export function describeDecodeFailure(
     // not start at a frame boundary — bytes were lost before the header, or the first byte of
     // the header is damaged — which on a real link is the signature of a block arriving
     // broken rather than of a wrong decoder.
-    detail =
-      failure.reason === 'magic'
-        ? 'first byte is not 0xDD/0x22, so the span does not start at a frame boundary'
-        : 'span is shorter than the 25-byte DDT2 header'
+    if (failure.reason === 'magic') {
+      detail =
+        'first byte is not 0xDD/0x22, so the span does not start at a frame boundary'
+    } else if (failure.reason === 'lost-marker') {
+      detail =
+        'the span has no [SOB], so the frame boundary itself never arrived — these bytes ' +
+        'cannot become a frame on any reading'
+    } else {
+      detail = 'span is shorter than the 25-byte DDT2 header'
+    }
   } else {
     const h = failure.header
     // seq is in the line because a field test compares this against what the
     // sender logged for the same frame; without it the two logs cannot be joined.
-    const claim =
-      `${h.sourceStation}→${h.destStation} seq=${h.seq} session=${h.sessionId} type=${h.type} len=${h.length}`
+    const claim = `${h.sourceStation}→${h.destStation} seq=${h.seq} session=${h.sessionId} type=${h.type} len=${h.length}`
     switch (failure.reason) {
       case 'truncated':
         detail =
@@ -79,5 +96,24 @@ export function describeDecodeFailure(
     }
   }
 
-  return `[Frame] Failed to decode a ${rawFrame.length}-byte frame on ${portName} (${failure.reason}: ${detail}) — hex ${hex}${ellipsis}`
+  const parts = [detail]
+
+  if (failure.illegalYenc) {
+    parts.push(
+      `${failure.illegalYenc} position(s) could not be produced by the yEnc codec ` +
+        `(a banned byte unescaped, or an '=' followed by a byte that is not one of its escape bodies), ` +
+        `so these are not the bytes the peer wrote`,
+    )
+  }
+
+  if (failure.sameContentAsEarlier) {
+    parts.push(
+      `the last ${failure.sameContentAsEarlier.tailBytes} bytes are identical to ` +
+        `${failure.sameContentAsEarlier.attempts - 1} earlier failed span(s), so this is the same ` +
+        `content arriving again with only its beginning differing — and the CRC covers the whole ` +
+        `block, so a block whose beginning never arrived cannot be accepted on any attempt`,
+    )
+  }
+
+  return `[Frame] Failed to decode a ${rawFrame.length}-byte frame on ${portName} (${failure.reason}: ${parts.join('; ')}) — hex ${hex}${ellipsis}`
 }

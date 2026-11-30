@@ -55,6 +55,7 @@ export const FILE_OFFER_RESPONSE_TIMEOUT_MS = 20000
 // and which is a wrong zlib stream. See decode-failure.ts for the per-frame detail.
 const DECODE_REASON_MEANING: Record<DecodeFailureReason, string> = {
   magic: 'frame did not start with the DDT2 magic byte',
+  'lost-marker': 'frame boundary never arrived, so the span was not a frame on any reading',
   'short-header': 'frame was too short to contain a header',
   truncated: 'frame arrived cut short',
   crc: 'checksum mismatch (a bit flipped inside the frame)',

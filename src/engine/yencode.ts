@@ -5,7 +5,42 @@ const DEFAULT_BANNED = new Uint8Array([
   0x11, 0x13, 0x1a, 0x00, 0x84, 0xe7, 0xfd, 0xfe, 0xff, 0xc0, 0xdb,
 ])
 
-export function yencode(data: Uint8Array, banned: Uint8Array = DEFAULT_BANNED): Uint8Array {
+// Bodies the encoder can put after an '=': (banned + 64) & 0xff, '=' included because
+// the encoder escapes it too. Derived from DEFAULT_BANNED so it cannot drift.
+const ESCAPE_BODIES = new Set(
+  [...DEFAULT_BANNED, ESCAPE].map((b) => (b + OFFSET) & 0xff),
+)
+
+// Positions of a span that valid yEnc output cannot contain: a banned byte appearing
+// unescaped, or an '=' followed by something that is not one of its escape bodies.
+// Because the encoder escapes every banned byte and itself, a span with such a
+// position cannot be what the peer wrote — those bytes changed on the way here. This
+// is what proves air damage on a single span, without needing the sender's log: the
+// 2026-11-29 field capture had literal 0x11/0x13/0x00 and three illegal bodies.
+export function illegalYencPositions(data: Uint8Array): number[] {
+  const bad: number[] = []
+  let i = 0
+  while (i < data.length) {
+    const byte = data[i]!
+    if (byte === ESCAPE) {
+      const body = data[i + 1]
+      if (body === undefined || !ESCAPE_BODIES.has(body)) {
+        bad.push(i)
+      } else {
+        i++
+      }
+    } else if (DEFAULT_BANNED.includes(byte)) {
+      bad.push(i)
+    }
+    i++
+  }
+  return bad
+}
+
+export function yencode(
+  data: Uint8Array,
+  banned: Uint8Array = DEFAULT_BANNED,
+): Uint8Array {
   const out: number[] = []
   for (const byte of data) {
     if (banned.includes(byte) || byte === ESCAPE) {

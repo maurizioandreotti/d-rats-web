@@ -13,6 +13,17 @@ import {
   PIPELINE_BLOCKS_MAX,
   PIPELINE_BLOCKS_MIN,
 } from '../engine/file'
+import {
+  clampForceDelay,
+  clampWarmupIdleSeconds,
+  clampWarmupLength,
+  FORCE_DELAY_MIN,
+  FORCE_DELAY_MAX,
+  WARMUP_IDLE_MIN,
+  WARMUP_IDLE_MAX,
+  WARMUP_LENGTH_MIN,
+  WARMUP_LENGTH_MAX,
+} from '../engine/transmit-gate'
 
 function PickerMap({ onPick }: { onPick: (lat: number, lon: number) => void }) {
   useMapEvents({
@@ -322,6 +333,58 @@ export function ConfigPanel() {
           Blocks outstanding before an ack (D-RATS: 1–32). The reference still caps the window at
           4 KB, i.e. min(this, 4096 / block size) with a floor of 2.
         </p>
+        <div className="form-row">
+          <label htmlFor="force-delay">Force transmission delay</label>
+          <input
+            id="force-delay"
+            type="number"
+            min={FORCE_DELAY_MIN}
+            max={FORCE_DELAY_MAX}
+            step={1}
+            value={config.forceDelaySeconds}
+            onChange={(e) => updateConfig({ forceDelaySeconds: clampForceDelay(Number(e.target.value)) })}
+          />
+        </div>
+        <p className="help-text">
+          D-RATS&apos;s settings.force_delay (-32..32, default -2): a negative value waits a random
+          0.5–2 s before each transmit burst, a positive one waits exactly that long, 0 does not
+          wait. The wire format does not need this; a radio does, because the transmitter takes time
+          from key-up before its data channel carries the first bytes. The 2026-11-29 capture is the
+          shape it is for — every failed span shared its last 62 bytes while its first ~50 differed,
+          so the beginning of each transmission is the part that never arrives. This is the
+          reference&apos;s configured default, and the port had no wait at all.
+        </p>
+        <div className="form-row">
+          <label htmlFor="warmup-timeout">Warmup timeout</label>
+          <input
+            id="warmup-timeout"
+            type="number"
+            min={WARMUP_IDLE_MIN}
+            max={WARMUP_IDLE_MAX}
+            step={1}
+            value={config.warmupIdleSeconds}
+            onChange={(e) => updateConfig({ warmupIdleSeconds: clampWarmupIdleSeconds(Number(e.target.value)) })}
+          />
+        </div>
+        <p className="help-text">
+          After this many idle seconds the warm-up frame (type 254, session 0, between the two
+          &apos;!&apos; stations) goes out before the first real frame, so the key-up ramp falls on the
+          warm-up instead of on a frame that has to arrive. 0 is the reference&apos;s current default:
+          warm-up at connect only.
+        </p>
+        <div className="form-row">
+          <label htmlFor="warmup-length">Warmup length</label>
+          <input
+            id="warmup-length"
+            type="number"
+            min={WARMUP_LENGTH_MIN}
+            max={WARMUP_LENGTH_MAX}
+            step={8}
+            value={config.warmupLengthBytes}
+            onChange={(e) => updateConfig({ warmupLengthBytes: clampWarmupLength(Number(e.target.value)) })}
+          />
+        </div>
+        <p className="help-text">Bytes in the warm-up frame&apos;s data (D-RATS: 0..64, steps of 8, default 16).</p>
         <div className="form-row">
           <label htmlFor="allow-remote-files">Remote file transfers</label>
           <input

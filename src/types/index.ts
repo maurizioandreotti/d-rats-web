@@ -162,6 +162,20 @@ export interface AppConfig {
   // D-RATS's settings.ddt_block_outlimit (config UI: 1–32, default 4): blocks outstanding
   // before an ack, still capped by the reference's 4 KB window.
   pipelineBlocks: number
+  // D-RATS's settings.force_delay (config UI: -32..32, default -2). Negative means a random
+  // wait between 0.5 s and abs(value) s before a transmit burst, positive exactly that long,
+  // 0 no wait. It is not a wire rule — it is the radio's: the transmitter needs time from
+  // key-up before its data channel carries the first bytes, which is the shape the field
+  // failure has (block tails intact, block heads lost on every attempt).
+  forceDelaySeconds: number
+  // D-RATS's settings.warmup_timeout (config UI: 0..16, default 0): after this many idle
+  // seconds the warm-up frame goes out before the first real frame of the burst, so the key-up
+  // ramp falls on the warm-up and not on a frame that has to arrive. 0 keeps the reference's
+  // current behaviour, warm-up at connect only.
+  warmupIdleSeconds: number
+  // D-RATS's settings.warmup_length (config UI: 0..64, steps of 8, default 16): bytes in the
+  // warm-up frame's data.
+  warmupLengthBytes: number
   // D-RATS's download_dir equivalent. A picked folder handle does not expose
   // its absolute path to the page, so this is the path the operator records for
   // the shared folder: it is what the Files tab and the event log display.

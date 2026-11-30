@@ -452,6 +452,13 @@ export function useDratsEngine() {
     })
   }, [config.blockSizeBytes, config.pipelineBlocks])
 
+  useEffect(() => {
+    // Same for the transmit gate: the wait before a burst and the idle warm-up decide whether the
+    // first bytes of a transmission reach the peer, and the gate reads them from config, so a
+    // change here has to reach the ports that are already connected.
+    transportMgrRef.current?.applyTransmitGateOptions()
+  }, [config.forceDelaySeconds, config.warmupIdleSeconds, config.warmupLengthBytes])
+
   const autoConnectRan = useRef(false)
 
   useEffect(() => {

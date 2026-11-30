@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware'
 import type { AppConfig } from '../types'
 import { DEFAULT_RATFLECTOR_HOST } from './ratflector-list-store'
 import { DEFAULT_FILE_BLOCK_SIZE, DEFAULT_PIPELINE_BLOCKS } from '../engine/file'
+import { DEFAULT_FORCE_DELAY_SECONDS, DEFAULT_WARMUP_IDLE_SECONDS, DEFAULT_WARMUP_LENGTH_BYTES } from '../engine/transmit-gate'
 
 interface ConfigState {
   config: AppConfig
@@ -13,7 +14,7 @@ interface ConfigState {
   resetConfig: () => void
 }
 
-const CURRENT_VERSION = 4
+const CURRENT_VERSION = 5
 
 const DEFAULT_CONFIG: AppConfig = {
   myCallsign: '',
@@ -65,6 +66,9 @@ const DEFAULT_CONFIG: AppConfig = {
   // parameter both ends must share — it is not negotiated on the link.
   blockSizeBytes: DEFAULT_FILE_BLOCK_SIZE,
   pipelineBlocks: DEFAULT_PIPELINE_BLOCKS,
+  forceDelaySeconds: DEFAULT_FORCE_DELAY_SECONDS,
+  warmupIdleSeconds: DEFAULT_WARMUP_IDLE_SECONDS,
+  warmupLengthBytes: DEFAULT_WARMUP_LENGTH_BYTES,
 }
 
 export const useConfigStore = create<ConfigState>()(
@@ -98,9 +102,10 @@ export const useConfigStore = create<ConfigState>()(
       version: CURRENT_VERSION,
       // The persisted shape is the store state, so the migration has to hand back
       // `{ config }` — returning the bare AppConfig would merge its fields next to
-      // `config` instead of into it. A stored config from before v4 has no block size,
-      // and the two ends of a field link have to agree on it, so the new fields are
-      // defaulted rather than left undefined.
+      // `config` instead of into it. A stored config from before v4 has no block size and one
+      // from before v5 has no transmit-gate values; both are defaulted rather than left
+      // undefined, because the gate reads them on every send and the two ends of a field link
+      // have to agree on the block size.
       migrate: (persisted) => {
         const stored = (persisted as { config?: Partial<AppConfig> })?.config
         const config: AppConfig = {
@@ -108,6 +113,9 @@ export const useConfigStore = create<ConfigState>()(
           ...stored,
           blockSizeBytes: stored?.blockSizeBytes ?? DEFAULT_FILE_BLOCK_SIZE,
           pipelineBlocks: stored?.pipelineBlocks ?? DEFAULT_PIPELINE_BLOCKS,
+          forceDelaySeconds: stored?.forceDelaySeconds ?? DEFAULT_FORCE_DELAY_SECONDS,
+          warmupIdleSeconds: stored?.warmupIdleSeconds ?? DEFAULT_WARMUP_IDLE_SECONDS,
+          warmupLengthBytes: stored?.warmupLengthBytes ?? DEFAULT_WARMUP_LENGTH_BYTES,
         }
         return { ...(persisted as object), config }
       },

@@ -35,8 +35,10 @@ Port the D-RATS GTK desktop application to a browser-based PWA using React + Typ
 - `ratflector.ts` — WebSocket bridge to ratflector (TCP proxy)
 - `gps.ts` — NMEA/APRS/GPS-A parsing
 - `crc.ts` — CRC-CCITT (0x1021) implementation
-- `yencode.ts` — yEnc codec (banned bytes + escape handling)
-- `decode-failure.ts` — why a `[SOB]...[EOB]` span could not be decoded, as one readable event-log line: the reason (`crc` / `truncated` / `inflate`), what the header claimed, how many payload bytes actually arrived, and the span as received in hex
+- `yencode.ts` — yEnc codec (banned bytes + escape handling), plus `illegalYencPositions()`: the positions valid encoder output cannot contain (a banned byte unescaped, or an `=` followed by something that is not one of its escape bodies). A span with one of those is provably not what the peer wrote — this is what proves air damage from a single capture without the sender's log.
+- `span-history.ts` — tail key (48 bytes) of failed spans, so twenty readings of the same block read as retransmission of one damaged block rather than twenty different damaged blocks. The field spans agreed on their last 62 bytes and differed before that, so the key has to sit inside the part known to survive every attempt.
+- `transmit-gate.ts` — the reference's two transmit-side rules: a wait before each burst (`settings.force_delay`, UI -32..32, configured default **-2** = random 0.5–2 s; positive = exactly that long, 0 = none, applied once per burst) and the idle warm-up (`settings.warmup_timeout` 0..16 default 0, `settings.warmup_length` 0..64 steps of 8 default 16). Neither is a wire rule; both exist because the transmitter needs time from key-up before its data channel carries the first bytes, which is exactly the shape of the 2026-11-29 failure (block tails identical across attempts, block heads lost on every attempt). Applied to serial ports only: a TCP bridge has no key-up.
+- `decode-failure.ts` — why a `[SOB]...[EOB]` span could not be decoded, as one readable event-log line: the reason (`crc` / `truncated` / `inflate` / `lost-marker`), what the header claimed, how many payload bytes actually arrived, the illegal-yEnc positions, whether the tail matches an earlier failed span, and the span as received in hex
 
 ### UI Layer (`src/components/`)
 - `Layout.tsx` — Tab-based layout with station sidebar
@@ -100,6 +102,19 @@ Raw frame: struct.pack("!BHBBHH8s8s", magic, seq, session, type, checksum, lengt
 - DTR/RTS assertion required for ICOM radios
 - Warmup frame sent after connect (type 254, session 0)
 - Read loop filters XON/XOFF bytes, passes rest to transport
+- Sending goes through `TransmitGate`: the configured wait once per burst, then the warm-up frame
+  when the gate has been idle longer than `warmupIdleSeconds`. A burst is a run of frames written
+  back to back (the reference applies its delay once per pass over its output queue), so the flag
+  resets after a quiet gap longer than one frame's worth of air time. Config changes reach the
+  connected ports without a reconnect (`TransportManager.applyTransmitGateOptions()`), and the Files
+  tab shows the values in use. The gate is not applied to ratflector ports: a TCP bridge has no
+  key-up.
+- A binary span closed by an `[EOB]` with no `[SOB]` can never become a frame — the reference's
+  `unpack()` refuses it too ("Block has no header/trailer") — so `transport.ts` reports it as
+  `lost-marker` and drops it instead of keeping it as frame data in progress. The text paths only
+  look at bytes text can contain, because decoding binary bytes as text turns every invalid UTF-8
+  sequence into U+FFFD and changes the span; keeping such a span in the buffer is what silenced
+  chat and GPS for the rest of the field session (17 of them in the 4180-byte capture).
 
 ### Session Establishment & File Transfer
 - Session ids are directional: outgoing frames for a negotiated session (file transfer) are addressed using the *peer's* chosen id, not your own — `session-mgr.ts`'s `outgoing()` rewrites `sessionId` from local to remote automatically. Chat (id 1) and control (id 0) are fixed/reserved and skip this rewrite.

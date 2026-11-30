@@ -5,10 +5,12 @@ import { parseIcomGps, parseRawNmeaGps } from './gps'
 import { SESSION_CHAT } from './ddt2'
 import { describeDecodeFailure } from './decode-failure'
 import type { DecodeFailure } from './decode-failure'
+import { clampForceDelay, clampWarmupIdleSeconds, clampWarmupLength, warmupFrame, type TransmitGateOptions } from './transmit-gate'
 import type { DDT2Frame, PortConfig } from '../types'
 import { usePortStore } from '../store/port-store'
 import { useStationStore } from '../store/station-store'
 import { useEventStore } from '../store/event-store'
+import { useConfigStore } from '../store/config-store'
 
 export type FrameHandler = (frame: DDT2Frame, portName: string) => void
 // A decode failure is logged per span, but a transfer needs the count: that is what tells
@@ -17,6 +19,24 @@ export type FrameHandler = (frame: DDT2Frame, portName: string) => void
 export type DecodeFailureHandler = (failure: DecodeFailure, portName: string) => void
 
 export class TransportManager {
+  // Applied at connect and again whenever the config panel changes, so the wait before a burst
+  // and the idle warm-up follow the values the operator set without a reconnect.
+  applyTransmitGateOptions(): void {
+    const options = this.transmitGateOptions()
+    for (const { transport } of this.serialTransports.values()) {
+      transport.setTransmitGateOptions(options)
+    }
+  }
+
+  private transmitGateOptions(): TransmitGateOptions {
+    const config = useConfigStore.getState().config
+    return {
+      forceDelaySeconds: clampForceDelay(config.forceDelaySeconds),
+      warmupIdleSeconds: clampWarmupIdleSeconds(config.warmupIdleSeconds),
+      warmupLengthBytes: clampWarmupLength(config.warmupLengthBytes),
+    }
+  }
+
   private serialTransports = new Map<string, { serial: RadioSerial; transport: Transport }>()
   private ratflectorTransports = new Map<string, RatflectorConnection>()
   private onFrame: FrameHandler | null = null
@@ -137,6 +157,14 @@ export class TransportManager {
       const port = await RadioSerial.requestPort()
       const serial = new RadioSerial()
       const transport = new Transport(serial)
+      // The two radio-side rules the reference has and this port did not: a wait before each
+      // transmit burst, and a warm-up frame before the first frame after an idle gap. Both exist
+      // because the transmitter needs time from key-up before its data channel carries the first
+      // bytes, which is exactly the shape of the 2026-11-29 failure (block tails intact, block
+      // heads lost on every attempt) — so this is the part of the reference a field test can act
+      // on rather than only compare against. A ratflector port is not gated: a TCP bridge has no
+      // key-up, and this method only runs for serial ports.
+      transport.setTransmitGateOptions(this.transmitGateOptions())
 
       transport.setOnFrame((frame) => this.onFrame?.(frame, name))
       transport.setOnGpsString((text) => this.handleRawGps(text, name))
@@ -158,21 +186,9 @@ export class TransportManager {
         parity: config.serial?.parity ?? 'none',
       })
 
-      // Send warmup frame to wake radio from power-save (type 254, session 0, uncompressed)
-      const warmupFrame: DDT2Frame = {
-        header: {
-          magic: 0x22,
-          seq: 0,
-          sessionId: 0,
-          type: 254,
-          checksum: 0,
-          length: 16,
-          sourceStation: '!',
-          destStation: '!',
-        },
-        data: new Uint8Array(16).fill(0x01),
-      }
-      await transport.sendFrame(warmupFrame, false)
+      // Warm-up at connect, which is also the first frame after an idle gap, so it goes through
+      // the gate: the configured wait happens first, then the frame itself.
+      await transport.sendFrame(warmupFrame(this.transmitGateOptions().warmupLengthBytes), false)
       console.log('[TransportManager] Warmup frame sent')
 
       this.serialTransports.set(name, { serial, transport })

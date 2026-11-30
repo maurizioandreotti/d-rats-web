@@ -10,6 +10,7 @@ import type { FileTransferEngine } from '../engine/file'
 import type { RPCEngine } from '../engine/rpc'
 import { formatFileSize as formatSize } from '../utils/format'
 import { clampBlocksize, clampPipelineBlocks, windowBlocksFor } from '../engine/file'
+import { clampForceDelay, clampWarmupIdleSeconds, clampWarmupLength } from '../engine/transmit-gate'
 import { SharedFiles } from './SharedFiles'
 import { RemoteBrowser } from './RemoteBrowser'
 
@@ -39,6 +40,15 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   // on the wire and the ones the failure lines quote.
   const blockSizeBytes = clampBlocksize(config.blockSizeBytes)
   const windowBlocks = windowBlocksFor(blockSizeBytes, clampPipelineBlocks(config.pipelineBlocks))
+
+  // The transmit gate is the other half of what a field test has to see from one screen: the wait
+  // before a burst and the idle warm-up decide whether the first bytes of a transmission reach the
+  // peer, and the failure lines quote the block size they were sent with.
+  const forceDelay = clampForceDelay(config.forceDelaySeconds)
+  const warmupIdle = clampWarmupIdleSeconds(config.warmupIdleSeconds)
+  const warmupLength = clampWarmupLength(config.warmupLengthBytes)
+  const delayText = forceDelay < 0 ? `0.5–${Math.abs(forceDelay)} s` : forceDelay > 0 ? `${forceDelay} s` : 'no wait'
+  const warmupText = warmupIdle > 0 ? `after ${warmupIdle} s idle` : 'at connect only'
 
   // Shared between the Local pane (Upload target) and the Remote pane
   // (Connect/Download/Delete target) — one station selector drives both,
@@ -131,6 +141,11 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
         <p className="help-text">
           Active block size {blockSizeBytes} bytes, window {windowBlocks} blocks. The peer must be
           set to the same block size — it is not negotiated on the air.
+        </p>
+        <p className="help-text">
+          Transmit gate: {delayText} before each burst, warm-up frame {warmupText} ({warmupLength} bytes).
+          Both are what the reference does about the beginning of a transmission, and the field
+          capture shows the head of every block is the part that never arrives.
         </p>
 
         {transfers.length === 0 && (

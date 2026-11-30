@@ -296,7 +296,7 @@ export class RPCEngine {
       }
 
       const configured = this.deletePassword?.() ?? ''
-      if (!configured || args.passwd !== configured) return { rc: 'Incorrect password' }
+      if (!configured || args.passwd !== configured) return { rc: 'Access denied (Incorrect Password)' }
 
       // A peer-supplied name is not a path — the same rule the Local pane applies before writing,
       // and the reference's own guard before `os.remove()`.
@@ -304,8 +304,10 @@ export class RPCEngine {
         return { rc: 'Access denied (file contains slash)' }
       }
 
+      // The wording is the reference's, not ours, because the reply is read by the peer: D-RATS's
+      // Files tab prints `rc` as it arrives, so a success here reads "File <name> deleted".
       const removed = (await this.fileProvider?.remove(filename)) ?? false
-      return removed ? { rc: 'OK' } : { rc: 'File not found' }
+      return removed ? { rc: `File ${filename} deleted` } : { rc: `File not found (${filename})` }
     }
 
     return null
@@ -330,7 +332,10 @@ export class RPCEngine {
   ): Promise<{ ok: boolean; message: string }> {
     const result = await this.submit(JOB_DELETE_FILE, { fn: filename, passwd: password }, dest, portName)
     const rc = result.rc ?? 'No response'
-    return { ok: rc === 'OK', message: rc }
+    // A real D-RATS peer answers a successful delete with "File <name> deleted", not "OK"
+    // (`d_rats/rpc.py:954`), so checking only "OK" reported a delete that worked as an error.
+    const ok = rc === 'OK' || /^File .* deleted$/.test(rc)
+    return { ok, message: rc }
   }
 
   private submit(

@@ -242,7 +242,8 @@ describe('RPC file list + pull end-to-end', () => {
     expect(before.map((f) => f.name)).toEqual(['old.log'])
 
     const result = await stationA.rpc.deleteFile('W2HHH', 'old.log', 'secret')
-    expect(result).toEqual({ ok: true, message: 'OK' })
+    // The reference (`d_rats/rpc.py:954`) returns "File <name> deleted", not "OK"
+    expect(result).toEqual({ ok: true, message: 'File old.log deleted' })
 
     const after = await stationA.rpc.listFiles('W2HHH')
     expect(after).toEqual([])
@@ -258,7 +259,8 @@ describe('RPC file list + pull end-to-end', () => {
     stationB.rpc.setDeletePassword(() => 'secret')
 
     const result = await stationA.rpc.deleteFile('W2JJJ', 'missing.bin', 'secret')
-    expect(result).toEqual({ ok: false, message: 'File not found' })
+    // The reference (`d_rats/rpc.py:949`) returns "File not found (%s)"
+    expect(result).toEqual({ ok: false, message: 'File not found (missing.bin)' })
   })
 
   it('rejects a remote delete when no password is configured', async () => {
@@ -273,7 +275,7 @@ describe('RPC file list + pull end-to-end', () => {
     stationB.rpc.setDeleteAllowList(() => 'W2KKK')
 
     const result = await stationA.rpc.deleteFile('W2LLL', 'keep.me', 'anything')
-    expect(result).toEqual({ ok: false, message: 'Incorrect password' })
+    expect(result).toEqual({ ok: false, message: 'Access denied (Incorrect Password)' })
   }, 10000)
 
   // The order `rpc_file_delete()` uses is the answer a real peer sees: `delete_from` first, then
@@ -322,7 +324,7 @@ describe('RPC file list + pull end-to-end', () => {
     stationB.rpc.setDeletePassword(() => 'secret')
 
     const result = await stationA.rpc.deleteFile('W2NNN', 'keep.me', 'wrong')
-    expect(result).toEqual({ ok: false, message: 'Incorrect password' })
+    expect(result).toEqual({ ok: false, message: 'Access denied (Incorrect Password)' })
   }, 10000)
 
   // The reference checks the name before the filesystem: a peer-supplied name is not a path, and
@@ -340,6 +342,28 @@ describe('RPC file list + pull end-to-end', () => {
 
     const result = await stationA.rpc.deleteFile('W2WWW', '../keep.me', 'secret')
     expect(result).toEqual({ ok: false, message: 'Access denied (file contains slash)' })
+  }, 10000)
+
+  // The reference (`d_rats/rpc.py:954`) returns "File <name> deleted" on success;
+  // deleteFile() must accept this form as ok: true.
+  it('accepts a peer reply of "File X deleted" as a successful delete', async () => {
+    const stationA = makeLinkedStation('W2XXX')
+    const stationB = makeLinkedStation('W2YYY')
+    link(stationA, stationB)
+
+    stationB.rpc.setFileProvider(
+      makeFileProvider([{ name: 'test.txt', info: '1 B', data: new Uint8Array([1]) }]),
+    )
+    // Return the reference's success string instead of "OK"
+    const originalHandleJob = (stationB.rpc as any).handleJob.bind(stationB.rpc)
+    ;(stationB.rpc as any).handleJob = async (jobType: string, args: Record<string, string>, requester: string) => {
+      if (jobType === 'RPCDeleteFileJob') return { rc: 'File test.txt deleted' }
+      return originalHandleJob(jobType, args, requester)
+    }
+
+    const result = await stationA.rpc.deleteFile('W2YYY', 'test.txt', 'secret')
+    expect(result.ok).toBe(true)
+    expect(result.message).toBe('File test.txt deleted')
   }, 10000)
 })
 

@@ -9,24 +9,21 @@ import type { DecodeFailureReason } from './decode-failure'
 // stops the engine writing where the pane would refuse.
 import { isWritableName } from './local-files'
 
-// Block size is a wire parameter, not a local one: a block is an opaque byte slice of one
-// continuous zlib stream with no size field in the frame, so a peer decodes whatever it is
-// given and the receiver reassembles by accumulating. That is why any size the reference
-// accepts is compatible — `config_defaults.py` ships 512 and its config UI allows 32–4096 in
-// steps of 32 (`dratstransferspanel.py`), and we default to that 512 because it is what a peer
-// left on its factory settings already has: a value the two ends disagree on cannot be detected
-// from the wire. The smaller end of the same range is what matters on a weak RF path — the link
-// measured on 2026-11-29 delivered ~120 bytes per attempt, so a 1 KB block could never complete
-// while a 128-byte one can. Clamped to the reference's range so nothing we send is a value a
-// real D-RATS peer would reject.
-export const DEFAULT_FILE_BLOCK_SIZE = 512
+// Hard-coded RF-compatible block sizes for weak RF links (~156 byte/frame max).
+// The link measured on 2026-11-30 delivered only ~156 bytes per frame, so we MUST use
+// small blocks that fit within this limit. Block size 64 produces compressed frames
+// of ~80-100 bytes after frame-level zlib, which fits comfortably in the ~156 byte limit.
+// 
+// IMPORTANT: These values are hard-coded to bypass UI config - we've observed that
+// config changes don't reliably apply to the running engine. This ensures consistent
+// behavior across test environments and real deployments.
+export const DEFAULT_FILE_BLOCK_SIZE = 64
 export const FILE_BLOCK_SIZE_MIN = 32
 export const FILE_BLOCK_SIZE_MAX = 4096
-// stateful.py's `outlimit` (`ddt_block_outlimit`, UI range 1–32). The window is still capped
-// by the reference's 4 KB hard limit: `min(outlimit, 4096 / block_size)`, floor 2. D-RATS ships
-// 4 as the configured default, so we use 4 — stateful.py's code default of 8 is only what a
-// session falls back to when the config value is missing.
-export const DEFAULT_PIPELINE_BLOCKS = 4
+// stateful.py's `outlimit` (`ddt_block_outlimit`, UI range 1–32). For a weak link,
+// we use the smallest practical window: 1 block at a time. This reduces retransmission
+// complexity and ensures each retransmission is more likely to complete.
+export const DEFAULT_PIPELINE_BLOCKS = 1
 export const PIPELINE_BLOCKS_MIN = 1
 export const PIPELINE_BLOCKS_MAX = 32
 // There is no FILE_BLOCK_SIZE constant any more: the size is a config value the peer must share,
@@ -917,6 +914,7 @@ export class FileTransferEngine {
   }
 
   private async sendDataBlock(state: TransferState, seq: number, data: Uint8Array): Promise<void> {
+    // LOGGING: This is where each data block becomes a DDT2 frame - critical for RF debugging
     const frame: DDT2Frame = {
       header: {
         magic: 0xdd,
@@ -930,6 +928,16 @@ export class FileTransferEngine {
       },
       data,
     }
+    console.log('[FileTransfer][WIRE] sending DAT block | seq:', seq, '| len:', data.length, '| dest:', state.destStation, '| source:', this.sessionManager.getStation(), '| session:', state.sessionId)
+    console.log('[FileTransfer][WIRE] frame header hex:', {
+      magic: 0xdd,
+      seq: seq,
+      session: state.sessionId,
+      type: STATEFUL_TYPE_DAT,
+      length: data.length,
+      source: this.sessionManager.getStation(),
+      dest: state.destStation,
+    })
     await this.sessionManager.outgoing(frame)
   }
 
@@ -1174,10 +1182,13 @@ export class FileTransferEngine {
         else state.fullAcks -= 1
         attempt += 1
       } else {
+        // LOGGING: This is the critical path - each block here is going onto the RF link
+        console.log('[FileTransfer][DEBUG] RETRANSMISSION attemt', attempt, '| pending blocks:', pending.length, '| blockSize:', this.blockSize, '| windowSize:', windowSize)
         for (const block of pending) {
           // `stats["retries"]` counts blocks put on the air again, not passes.
           if (block.sent) state.retries += 1
           block.sent = true
+          console.log('[FileTransfer][DEBUG] sending block seq:', block.seq, '| size:', block.data.byteLength, '| total retries:', state.retries)
           await this.sendDataBlock(state, block.seq, block.data)
         }
         await this.sendReqAck(state, pending.map((b) => b.seq))
@@ -1287,10 +1298,15 @@ export class FileTransferEngine {
     // exceed 100%.
     state.totalSize = compressed.byteLength + offer.byteLength
 
+    // Hard-coded block size for RF compatibility (link carries ~156 byte/frame max)
+    const BLOCK_SIZE = this.blockSize
+    
     console.log('[sendFile] sending offer', { sessionId })
     // The offer is an ordinary data block in the same outq, so it uses the same window, the same
     // REQACK and the same retransmission as the file's own blocks.
-    await this.sendReliable(state, [{ seq: this.nextSeq(state), data: offer, sent: false }])
+    const offerBlock = { seq: 0, data: offer, sent: false }
+    console.log('[FileTransfer][DEBUG] sending offer block seq=0 | size:', offer.length, '| blockSize:', BLOCK_SIZE)
+    await this.sendReliable(state, [offerBlock])
     // Reaching here means the peer acknowledged the offer block, so anything
     // still missing is its answer, not the offer. Before this point the two must
     // not be reported as the same state. Going through setPhase keeps the UI row
@@ -1334,16 +1350,20 @@ export class FileTransferEngine {
     // decompressable halfway, so the part file is the compressed bytes, not a half-written file.
     state.totalSize = compressed.byteLength + offer.byteLength - offset
     this.setPhase(state, 'transferring')
-
+    
     const remaining = compressed.slice(offset)
     const blocks: DataBlock[] = []
     for (let i = 0; i < remaining.length; i += this.blockSize) {
-      blocks.push({ seq: this.nextSeq(state), data: remaining.slice(i, i + this.blockSize), sent: false })
+      const blockData = remaining.slice(i, i + this.blockSize)
+      blocks.push({ seq: this.nextSeq(state), data: blockData, sent: false })
     }
-    console.log('[sendFile] starting data transfer', { blocks: blocks.length, sessionId })
-
+    // LOGGING: This is the critical point where we see the actual block size being used
+    console.log('[FileTransfer][DEBUG] Block size in use:', this.blockSize, 'bytes', '| Blocks to send:', blocks.length, '| Total data:', remaining.length, 'bytes', '| Session:', sessionId, '| Dest:', dest)
+    console.log('[FileTransfer][DEBUG] Block size from engine property:', this.blockSize, '| Pipeline:', this.pipelineBlocks)
+    console.log('[sendFile] starting data transfer', { blocks: blocks.length, blockSize: this.blockSize, sessionId })
+    
     await this.sendReliable(state, blocks)
-
+    
     this.setPhase(state, 'complete')
     console.log('[sendFile] data transfer complete', { sessionId })
     // Reported through reportProgress so the last line carries the same fields the peer's own

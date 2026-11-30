@@ -81,6 +81,30 @@ npm run format:check # Prettier check
 npm run typecheck  # tsc --noEmit
 ```
 
+## Deploy su innwww
+Lo script di deploy vive **fuori dal repo** in `/Users/maurizio/Documents/lavoro/sito innovation engineering/deploy_d_rat.py` (non nel gitignore perché non è nel repo). Lo spazio nel path richiede le virgolette:
+
+```bash
+# Deploy completo: incrementa version, build, upload FTP, aggiorna .last_deployed_version
+python3 "/Users/maurizio/Documents/lavoro/sito innovation engineering/deploy_d_rat.py" --bump --build
+
+# Opzioni:
+#   --bump     → incrementa il patch number in package.json (0.1.x → 0.1.x+1)
+#   --build    → compila prima di uploadare (necessario se non hai già fatto npm run build)
+#   --commit   → committa la nuova versione (opzionale, lo script fa anche git add/commit)
+#   --force    → forza l'upload anche se la version è già stata caricata
+#   --dry-run  → mostra cosa farebbe senza fare nulla
+#   --no-clean → non rimuove i file obsoleti remoti (default: rimuove)
+```
+
+**Regole deploy:**
+- Il patch number in `package.json` **deve cambiare a ogni upload** — è l'unico modo per sapere che build gira su una macchina di test. Lo script verifica questo automaticamente e rifiuta se il numero non cambia.
+- `.last_deployed_version` tiene traccia dell'ultima versione caricata (vicino allo script, non nel repo).
+- Il deploy rimuove automaticamente gli asset obsoleti da `d-rats-web/assets/` e i chunk workbox nella root del subfolder, così la cartella contiene solo i file della build corrente.
+- Prima di uploadare: assicurati che tutti i test siano green (`npm run test`).
+
+**Versione sul sito:** il numero che il PWA mostra nel pannello Info viene da `package.json`, impresso nel bundle al momento della compilazione. Se vedi un numero diverso dal commit, significa che c'è una build più vecchia in cache o non ancora aggiornata.
+
 ## Key Implementation Details
 
 ### DDT2 Frame Format

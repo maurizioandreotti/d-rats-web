@@ -9,3 +9,5 @@ session-*.md
 # FTP credentials for innwww. Read by the deploy script; must never reach the repo,
 # so it stays a local file referenced from AGENTS.md rather than a committed one.
 ftp_credentials.json
+
+# Deploy script (outside repo, in /Users/maurizio/Documents/lavoro/sito innovation engineering/)

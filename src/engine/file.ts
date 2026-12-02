@@ -9,21 +9,17 @@ import type { DecodeFailureReason } from './decode-failure'
 // stops the engine writing where the pane would refuse.
 import { isWritableName } from './local-files'
 
-// Hard-coded RF-compatible block sizes for weak RF links (~156 byte/frame max).
-// The link measured on 2026-11-30 delivered only ~156 bytes per frame, so we MUST use
-// small blocks that fit within this limit. Block size 64 produces compressed frames
-// of ~80-100 bytes after frame-level zlib, which fits comfortably in the ~156 byte limit.
-// 
+// Default D-RATS Python values (config_defaults.py: ddt_block_size=512, ddt_block_outlimit=4).
+// These match what a standard D-RATS peer expects — the block size is NOT negotiated on the
+// wire, so both sides MUST agree. We use the Python defaults to maximize compatibility.
 // IMPORTANT: These values are hard-coded to bypass UI config - we've observed that
 // config changes don't reliably apply to the running engine. This ensures consistent
 // behavior across test environments and real deployments.
-export const DEFAULT_FILE_BLOCK_SIZE = 64
+export const DEFAULT_FILE_BLOCK_SIZE = 512
 export const FILE_BLOCK_SIZE_MIN = 32
 export const FILE_BLOCK_SIZE_MAX = 4096
-// stateful.py's `outlimit` (`ddt_block_outlimit`, UI range 1–32). For a weak link,
-// we use the smallest practical window: 1 block at a time. This reduces retransmission
-// complexity and ensures each retransmission is more likely to complete.
-export const DEFAULT_PIPELINE_BLOCKS = 1
+// stateful.py's `outlimit` (`ddt_block_outlimit`, UI range 1–32). Matches D-RATS Python default.
+export const DEFAULT_PIPELINE_BLOCKS = 4
 export const PIPELINE_BLOCKS_MIN = 1
 export const PIPELINE_BLOCKS_MAX = 32
 // There is no FILE_BLOCK_SIZE constant any more: the size is a config value the peer must share,
@@ -729,11 +725,14 @@ export class FileTransferEngine {
       return
     }
 
+    console.log('[FileTransfer] handleIncoming', { sessionId, type, seq, phase: state.phase, direction: state.direction })
+
     // Any decoded frame on this session is evidence the peer is answering, whether it is a
     // block, an ack or a request for an ack — so it counts even when it changes nothing.
     state.framesSeen += 1
 
     if (type === STATEFUL_TYPE_DAT) {
+      console.log('[FileTransfer] DAT frame', { seq, dataLen: frame.data?.byteLength, phase: state.phase })
       // stateful.py resets the received list when a block 0 arrives after a
       // block 255: the sender only does that once it has been acked through the
       // whole 0-255 range, so a new window starts here. Without this the wrap
@@ -745,6 +744,7 @@ export class FileTransferEngine {
       // Processing it again would append the same bytes twice, so the inflate
       // result would be garbage and the byte count would be wrong.
       if (state.recvList.has(seq)) return
+
       state.recvList.add(seq)
       state.lastSeq = seq
 
@@ -763,6 +763,14 @@ export class FileTransferEngine {
         // FILE_OFFER_RESPONSE_TIMEOUT_MS wait, which a manual UI click can't
         // reliably beat.
         await this.acceptOffer(sessionId)
+        // The offer stays in recvList: the sender REQACKs it like any other
+        // block and an ack is built from recvList, so dropping it here would
+        // answer the request with an empty ACK and the offer would be
+        // retransmitted until the idle window runs out. expectedSeq is already
+        // (seq + 1) % 256 from above — the offer consumed block 0 and the
+        // file's blocks continue from 1, on both sides. A retransmitted offer
+        // is caught by the duplicate check above, because the offer is still
+        // in recvList at that point.
         return
       }
 
@@ -840,6 +848,15 @@ export class FileTransferEngine {
   }
 
   private async deliverInOrder(state: TransferState, seq: number, data: Uint8Array): Promise<void> {
+    console.log('[FileTransfer] deliverInOrder', { 
+      sessionId: state.sessionId, 
+      direction: state.direction, 
+      phase: state.phase,
+      seq, expectedSeq: state.expectedSeq, 
+      receivedBytes: state.receivedBytes, totalSize: state.totalSize,
+      dataLen: data.byteLength 
+    })
+
     // The first block that arrives after our answer ends the "waiting for first block"
     // state — the same moment the reference's status line changes from
     // "Waiting for first block" to "Receiving".
@@ -866,6 +883,14 @@ export class FileTransferEngine {
     // to safely call getCompletedData() as soon as it sees that, not race
     // the still-pending inflate.
     if (state.receivedBytes >= state.totalSize) {
+      console.log('[FileTransfer] COMPLETION CHECK', { 
+        receivedBytes: state.receivedBytes, 
+        totalSize: state.totalSize, 
+        chunks: state.chunks.length,
+        phase: state.phase,
+        direction: state.direction,
+        filename: state.filename 
+      })
       // Every chunk is a blind byte-slice of one continuous zlib stream
       // (see sendFile) — concatenate everything before inflating once, not
       // per block, or the result is still-compressed garbage.
@@ -875,9 +900,11 @@ export class FileTransferEngine {
         compressed.set(chunk, offset)
         offset += chunk.byteLength
       }
+      console.log('[FileTransfer] Compressed data hex (first 64B):', Array.from(compressed.slice(0, 64)).map(b => b.toString(16).padStart(2, '0')).join(' '))
 
       try {
         state.decodedData = await inflate(compressed)
+        console.log('[FileTransfer] Inflate OK, decoded length:', state.decodedData?.length)
         this.setPhase(state, 'complete')
         // `recv_file()` removes the part file after a successful write: the file is complete, so
         // a leftover prefix would make the next session for the same name answer RESUME with an
@@ -938,6 +965,7 @@ export class FileTransferEngine {
       source: this.sessionManager.getStation(),
       dest: state.destStation,
     })
+    console.log('[FileTransfer][WIRE] payload hex (first 32B):', Array.from(data.slice(0, Math.min(32, data.length))).map(b => b.toString(16).padStart(2, '0')).join(' '))
     await this.sessionManager.outgoing(frame)
   }
 
@@ -1303,8 +1331,12 @@ export class FileTransferEngine {
     
     console.log('[sendFile] sending offer', { sessionId })
     // The offer is an ordinary data block in the same outq, so it uses the same window, the same
-    // REQACK and the same retransmission as the file's own blocks.
-    const offerBlock = { seq: 0, data: offer, sent: false }
+    // REQACK and the same retransmission as the file's own blocks. It consumes the session's
+    // block 0 and the file's own blocks continue from 1: the receiver keeps the offer in its
+    // received list so it can ack it on request, so a data block re-using seq 0 would be dropped
+    // as a duplicate of the offer and the transfer could never reach its total size. A fresh
+    // transfer starts with oseq at 0, so nextSeq() numbers the offer 0.
+    const offerBlock = { seq: this.nextSeq(state), data: offer, sent: false }
     console.log('[FileTransfer][DEBUG] sending offer block seq=0 | size:', offer.length, '| blockSize:', BLOCK_SIZE)
     await this.sendReliable(state, [offerBlock])
     // Reaching here means the peer acknowledged the offer block, so anything

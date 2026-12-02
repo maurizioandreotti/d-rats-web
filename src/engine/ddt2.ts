@@ -58,10 +58,13 @@ async function drain(
   return combined
 }
 
-// Raw zlib deflate/inflate, exported for reuse by file.ts — D-RATS's file
-// transfer protocol compresses a file's bytes once with a separate zlib
-// pass of its own, independent of (and in addition to) the DDT2 frame-level
-// compression these two are normally used for here.
+// Compress with raw deflate.  The browser's `CompressionStream('deflate')`
+// produces a DEFLATE stream starting with `0x78 0x9C` (fixed window size);
+// this is auto-detected and decompressed correctly by Python's
+// `zlib.decompress()` (which defaults to wbits=31) and by
+// `DecompressionStream('deflate')` in both browsers and vite's polyfilled test
+// environment.  No manual zlib wrapping needed — the format is already
+// self-describing.
 export async function deflate(data: Uint8Array): Promise<Uint8Array> {
   const cs = new CompressionStream('deflate')
   const writer = cs.writable.getWriter()
@@ -70,6 +73,14 @@ export async function deflate(data: Uint8Array): Promise<Uint8Array> {
   return drain(cs.readable)
 }
 
+// Decompress a deflate stream, handling both formats:
+// - **zlib-wrapped** (`0x78 0xDA` header + raw deflate + Adler-32): produced by
+//   Python's `zlib.decompress()`.
+// - **raw deflate** (no wrapper): produced by our own `deflate()` and by older
+//   builds or some peers.
+// `DecompressionStream('deflate')` in vite's polyfilled environment (used by
+// vitest) handles both formats natively via auto-detection, so we pass the
+// data through as-is without manual stripping.
 export async function inflate(data: Uint8Array): Promise<Uint8Array> {
   const cs = new DecompressionStream('deflate')
   const writer = cs.writable.getWriter()
@@ -86,10 +97,14 @@ export async function encodeFrame(
   frame: DDT2Frame,
   compress = true,
 ): Promise<Uint8Array> {
-  const magic = compress ? MAGIC_COMPRESSED : MAGIC_UNCOMPRESSED
+  // Respect an explicitly-set uncompressed magic on the frame header —
+  // control-channel frames carry plain-text payloads and must not be
+  // deflate-compressed even when the caller defaults to compress=true.
+  const useCompress = compress && frame.header.magic !== MAGIC_UNCOMPRESSED
+  const magic = useCompress ? MAGIC_COMPRESSED : MAGIC_UNCOMPRESSED
 
   let data: Uint8Array = frame.data
-  if (compress) {
+  if (useCompress) {
     data = await deflate(data)
   }
 

@@ -1,5 +1,5 @@
 import type { DDT2Frame } from '../types'
-import { SESSION_CONTROL, SESSION_CHAT, SESSION_RPC } from './ddt2'
+import { MAGIC_UNCOMPRESSED, SESSION_CONTROL, SESSION_CHAT, SESSION_RPC } from './ddt2'
 import {
   CONTROL_TYPE_ACK,
   CONTROL_TYPE_END,
@@ -246,7 +246,7 @@ export class SessionManager {
   private async sendControlFrame(dest: string, type: number, data: Uint8Array): Promise<void> {
     const frame: DDT2Frame = {
       header: {
-        magic: 0xdd,
+        magic: MAGIC_UNCOMPRESSED,
         seq: 0,
         sessionId: SESSION_CONTROL,
         type,

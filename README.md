@@ -26,7 +26,16 @@ npm run build
 npm run preview
 ```
 
-## Installing as a Local App (No Web Server Required Afterward)
+# Executing in internet browser and Installing as a Local App from innovationengineering.it
+Open a browser able to execute Webapps (e.g. Chrome. Edge or what you prefer)
+
+Connect to https://www.innovationengineering.it/d-rats-web
+
+execute the app from the browser: after first download no data is elaborated by the server; the logic it's completely executed by the client
+
+install the webapp locally clicking on the "install app" button in the browser inteface (e.g for chrome it's in the top line aside to the url) 
+
+## Installing as a Local App (No Web Server Required )
 
 The app can be installed as a standalone desktop app (PWA) and used entirely offline, with no ongoing server, deployment, or internet connection needed. A local server is only required briefly, once, for the install step itself — this is a browser security requirement (service workers and Web Serial/File System Access both require a "secure context": `https://` or `http://localhost`, never `file://`), not something this project can skip.
 

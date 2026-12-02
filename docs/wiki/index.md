@@ -8,14 +8,14 @@
 
 ## Developer Docs
 
-The developer documentation lives in the [GitHub repository](https://github.com/maurizioandreotti/d-rats-web). The links below open it on GitHub.
+The developer documentation is bundled with the app: the links below open it right here, offline and without GitHub. The source lives in the [GitHub repository](https://github.com/maurizioandreotti/d-rats-web) (private: those links only open for the maintainer's logged-in GitHub session).
 
-- [Architecture](https://github.com/maurizioandreotti/d-rats-web/blob/main/docs/architecture.md) — layered architecture, engine, stores, UI flows
-- [Protocols](https://github.com/maurizioandreotti/d-rats-web/blob/main/docs/protocols.md) — DDT2, control, chat, file, RPC, GPS, ratflector wire formats
-- [API Reference](https://github.com/maurizioandreotti/d-rats-web/blob/main/docs/api-reference.md) — symbol-level engine/store/hook/component API
-- [Development](https://github.com/maurizioandreotti/d-rats-web/blob/main/docs/development.md) — setup, scripts, conventions
-- [Deployment](https://github.com/maurizioandreotti/d-rats-web/blob/main/docs/deployment.md) — build, PWA install, static hosting, bridge
-- [Testing](https://github.com/maurizioandreotti/d-rats-web/blob/main/docs/testing.md) — Vitest patterns & manual radio verification
+- [Architecture](./architecture.md) — layered architecture, engine, stores, UI flows
+- [Protocols](./protocols.md) — DDT2, control, chat, file, RPC, GPS, ratflector wire formats
+- [API Reference](./api-reference.md) — symbol-level engine/store/hook/component API
+- [Development](./development.md) — setup, scripts, conventions
+- [Deployment](./deployment.md) — build, PWA install, static hosting, bridge
+- [Testing](./testing.md) — Vitest patterns & manual radio verification
 
 See also: [README](https://github.com/maurizioandreotti/d-rats-web/blob/main/README.md) · [CONTRIBUTING](https://github.com/maurizioandreotti/d-rats-web/blob/main/CONTRIBUTING.md) · [SECURITY](https://github.com/maurizioandreotti/d-rats-web/blob/main/SECURITY.md)
 

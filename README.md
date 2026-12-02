@@ -33,7 +33,10 @@ Connect to https://www.innovationengineering.it/d-rats-web
 
 execute the app from the browser: after first download no data is elaborated by the server; the logic it's completely executed by the client
 
-install the webapp locally clicking on the "install app" button in the browser inteface (e.g for chrome it's in the top line aside to the url) 
+install the webapp locally clicking on the "install app" button in the browser interface (e.g for chrome it's in the top line aside to the url):
+
+![The app in the browser, with the install icon next to the URL in the address bar (Chrome)](docs/images/install-app.png)
+
 
 ## Installing as a Local App (No Web Server Required )
 

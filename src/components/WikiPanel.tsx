@@ -6,6 +6,7 @@ import wikiIndex from '../../docs/wiki/index.md?raw'
 import wikiFeatures from '../../docs/wiki/features.md?raw'
 import wikiRadioSetup from '../../docs/wiki/radio-setup.md?raw'
 import wikiTechnical from '../../docs/wiki/technical.md?raw'
+import wikiArchitecture from '../../docs/wiki/architecture.md?raw'
 import wikiTroubleshooting from '../../docs/wiki/troubleshooting.md?raw'
 
 const PAGES: Record<string, { title: string; content: string }> = {
@@ -13,6 +14,7 @@ const PAGES: Record<string, { title: string; content: string }> = {
   features: { title: 'Features', content: wikiFeatures },
   'radio-setup': { title: 'Radio Setup', content: wikiRadioSetup },
   technical: { title: 'Technical Aspects', content: wikiTechnical },
+  architecture: { title: 'Webapp Architecture', content: wikiArchitecture },
   troubleshooting: { title: 'Troubleshooting', content: wikiTroubleshooting },
 }
 

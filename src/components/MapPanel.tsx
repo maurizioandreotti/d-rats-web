@@ -1,5 +1,5 @@
-import { useEffect, useRef, useCallback, useState } from 'react'
-import { MapContainer, TileLayer, Marker, Popup, useMap, useMapEvents } from 'react-leaflet'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { MapContainer, TileLayer, Marker, Popup, Polyline, CircleMarker, useMap, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { useStationStore } from '../store/station-store'
@@ -16,6 +16,7 @@ import {
   type CacheRunResult,
 } from '../engine/tile-cache'
 import { logEvent } from '../store/event-store'
+import { parseGpx, gpxBounds, gpxPointCount, type GpxFile } from '../engine/gpx'
 
 // A tile layer can only be served offline for tiles it has already seen, so the
 // panel fills the same cache the service worker reads from (#3). The Cache API is
@@ -298,6 +299,27 @@ export function MapPanel() {
     logEvent('Tile cache cleared', 'info')
   }, [])
 
+  const [gpx, setGpx] = useState<GpxFile | null>(null)
+
+  const handleGpxFile = useCallback(async (file: File) => {
+    const parsed = parseGpx(await file.text(), file.name)
+    const points = gpxPointCount(parsed)
+    if (points === 0) {
+      logEvent(`GPX ${file.name}: no usable point — the file has no track point or waypoint`, 'error')
+      return
+    }
+    setGpx(parsed)
+    const bounds = gpxBounds(parsed)
+    if (map && bounds) {
+      map.fitBounds(L.latLngBounds([bounds.south, bounds.west], [bounds.north, bounds.east]))
+    }
+    logEvent(
+      `GPX ${file.name}: ${points} point(s) in ${parsed.tracks.length} track(s), ` +
+        `${parsed.waypoints.length} waypoint(s)`,
+      'info',
+    )
+  }, [map])
+
   return (
     <div>
       <h2>Map</h2>
@@ -325,6 +347,29 @@ export function MapPanel() {
         }}
         onClear={handleCacheClear}
       />
+      <div className="map-toolbar">
+        <label htmlFor="gpx-file">GPX track</label>
+        <input
+          id="gpx-file"
+          type="file"
+          accept=".gpx"
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            if (file) void handleGpxFile(file)
+          }}
+        />
+        <button
+          className="btn"
+          onClick={() => setGpx(null)}
+          disabled={!gpx}
+          title="Remove the loaded track from the map"
+        >
+          Clear track
+        </button>
+        <span className="map-cache-status">
+          {gpx ? `${gpx.name}: ${gpxPointCount(gpx)} point(s)` : 'No track loaded'}
+        </span>
+      </div>
       <div className="map-container">
         <MapContainer
           center={myPosition ? [myPosition.lat, myPosition.lon] : config.mapCenter}
@@ -380,18 +425,41 @@ export function MapPanel() {
               </Popup>
             </Marker>
           ))}
+          {gpx?.tracks.length
+            ? gpx.tracks.map((track) => (
+                <Polyline
+                  key={track.name}
+                  positions={track.points.map((p) => [p.lat, p.lon])}
+                  pathOptions={{ color: '#7c3aed', weight: 3 }}
+                >
+                  <Popup>{track.name}</Popup>
+                </Polyline>
+              ))
+            : null}
+          {gpx?.waypoints.length
+            ? gpx.waypoints.map((p, i) => (
+                <CircleMarker
+                  key={`wpt-${i}`}
+                  center={[p.lat, p.lon]}
+                  radius={4}
+                  pathOptions={{ color: '#7c3aed', weight: 2 }}
+                />
+              ))
+            : null}
         </MapContainer>
       </div>
 
       <div className="legend">
         <span className="legend-dot own" /> My Position
         <span className="legend-dot station" /> Stations
+        <span className="legend-dot gpx" /> GPX track
       </div>
 
       <p className="note">
         Drag marker to adjust position, or use the 📍 button for GPS location.
         Set coordinates in the Config tab.
         Tiles stored with "Cache current view" are what the map can show offline.
+        A loaded GPX track is drawn for this session only and is not stored.
       </p>
     </div>
   )

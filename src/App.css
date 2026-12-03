@@ -330,6 +330,13 @@
   padding: 3px 8px;
 }
 
+.station-list-ports {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text);
+  padding: 0 4px;
+}
+
 /* ---------- Cards (GTK Frame Style) ---------- */
 .panel-card {
   background: var(--bg-sidebar);
@@ -1005,6 +1012,10 @@
 
 .event-item.ping {
   border-left-color: #ffeb3b;
+}
+
+.event-item.error {
+  border-left-color: var(--error);
 }
 
 .event-item:last-child {

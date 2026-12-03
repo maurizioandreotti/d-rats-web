@@ -8,6 +8,19 @@ import type { DDT2Frame } from '../types'
 import type { ChatEngine } from '../engine/chat'
 import type { SessionManager } from '../engine/session-mgr'
 import { SESSION_POSITION } from '../engine/ddt2'
+import { useEventStore } from '../store/event-store'
+import type { EventLogEntry } from '../store/event-store'
+
+// A request that does nothing has to be visible somewhere: the Pings panel records
+// what was asked for, so an operator cannot tell an app-side no-op from a radio that
+// never keyed up. Anything that stops a send is written to the Events panel too (#8).
+function logEvent(text: string, type: EventLogEntry['type'] = 'error') {
+  useEventStore.getState().addEvent({ time: Date.now(), text, type })
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
 
 interface ContextMenu {
   x: number
@@ -28,6 +41,7 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   const ports = useConfigStore((s) => s.config.ports)
   const myCallsign = useConfigStore((s) => s.config.myCallsign)
   const removeStation = useStationStore((s) => s.removeStation)
+  const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
   // Own callsign pinned at the top so it can't be confused with the rest of
   // the heard stations (#16)
   const stationList = Object.values(stations).sort((a, b) => {
@@ -60,9 +74,15 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   const handlePing = useCallback(
     async (callsign: string) => {
       addPing({ from: 'me', to: callsign, type: 'request', data: 'Ping Request', timestamp: Date.now() })
+      const chat = chatRef.current
+      if (!chat) {
+        logEvent(`Ping ${callsign}: chat engine is not connected, nothing was written`)
+        return
+      }
       try {
-        await chatRef.current?.sendPing(callsign)
+        await chat.sendPing(callsign)
       } catch (err) {
+        logEvent(`Ping ${callsign} failed: ${errorMessage(err)}`)
         console.error('[StationsList] Ping failed:', err)
       }
     },
@@ -73,26 +93,43 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
     if (pingingAll) return
     setPingingAll(true)
 
-    const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
+    if (connectedPorts.length === 0) {
+      logEvent('Ping All: no connected ports, nothing was written')
+      setPingingAll(false)
+      return
+    }
+    const chat = chatRef.current
+    if (!chat) {
+      logEvent('Ping All: chat engine is not connected, nothing was written')
+      setPingingAll(false)
+      return
+    }
 
     for (const port of connectedPorts) {
       addPing({ from: 'me', to: 'CQCQCQ', type: 'request', data: 'Ping Request', timestamp: Date.now() })
       try {
-        await chatRef.current?.sendPing('CQCQCQ', undefined, port.name)
+        await chat.sendPing('CQCQCQ', undefined, port.name)
       } catch (err) {
+        logEvent(`Ping All on ${port.name} failed: ${errorMessage(err)}`)
         console.error('[StationsList] Ping all failed on port', port.name, err)
       }
       await new Promise(r => setTimeout(r, 500))
     }
 
     setPingingAll(false)
-  }, [ports, portStatuses, chatRef, addPing, pingingAll])
+  }, [connectedPorts, chatRef, addPing, pingingAll])
 
   const handleRequestPos = useCallback(async (callsign: string) => {
     const sessionMgr = sessionMgrRef.current
-    if (!sessionMgr) return
+    if (!sessionMgr) {
+      logEvent(`Request Position ${callsign}: session manager is not connected, nothing was written`)
+      return
+    }
 
-    const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
+    if (connectedPorts.length === 0) {
+      logEvent(`Request Position ${callsign}: no connected ports, nothing was written`)
+      return
+    }
     const data = new TextEncoder().encode('position?')
 
     for (const port of connectedPorts) {
@@ -113,17 +150,26 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
       try {
         await sessionMgr.outgoing(frame, port.name)
       } catch (err) {
+        logEvent(`Request Position ${callsign} on ${port.name} failed: ${errorMessage(err)}`)
         console.error('[StationsList] Position request failed for', callsign, err)
       }
     }
-  }, [ports, portStatuses, sessionMgrRef, addPing])
+  }, [connectedPorts, sessionMgrRef, addPing])
 
   const handleRequestAllPositions = useCallback(async () => {
     const sessionMgr = sessionMgrRef.current
-    if (!sessionMgr || requestingPos) return
+    if (requestingPos) return
+    if (!sessionMgr) {
+      logEvent('Request All Pos: session manager is not connected, nothing was written')
+      return
+    }
     setRequestingPos(true)
 
-    const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
+    if (connectedPorts.length === 0) {
+      logEvent('Request All Pos: no connected ports, nothing was written')
+      setRequestingPos(false)
+      return
+    }
     const data = new TextEncoder().encode('position?')
 
     for (const port of connectedPorts) {
@@ -144,13 +190,14 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
       try {
         await sessionMgr.outgoing(frame, port.name)
       } catch (err) {
+        logEvent(`Request All Pos on ${port.name} failed: ${errorMessage(err)}`)
         console.error('[StationsList] Position request failed on port', port.name, err)
       }
       await new Promise(r => setTimeout(r, 500))
     }
 
     setRequestingPos(false)
-  }, [ports, portStatuses, sessionMgrRef, addPing, requestingPos])
+  }, [connectedPorts, sessionMgrRef, addPing, requestingPos])
 
   const handleQrzLookup = useCallback((callsign: string) => {
     window.open(`https://www.qrz.com/db/${callsign}`, '_blank', 'noopener')
@@ -175,6 +222,9 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
           className="btn-ping-all"
           onClick={handlePingAll}
           disabled={pingingAll}
+          title={connectedPorts.length
+            ? `Writes to every connected port: ${connectedPorts.map((p) => p.name).join(', ')}`
+            : 'No connected ports — nothing can be written'}
         >
           {pingingAll ? 'Pinging...' : 'Ping All'}
         </button>
@@ -182,12 +232,18 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
           className="btn-reqpos-all"
           onClick={handleRequestAllPositions}
           disabled={requestingPos}
+          title={connectedPorts.length
+            ? `Writes to every connected port: ${connectedPorts.map((p) => p.name).join(', ')}`
+            : 'No connected ports — nothing can be written'}
         >
           {requestingPos ? 'Requesting...' : 'Request All Pos'}
         </button>
         <button className="btn-clear-all" onClick={handleClearAll} title="Clear all stations">
           Clear All
         </button>
+        <span className="station-list-ports" title="Requests are only written to connected ports">
+          {connectedPorts.length} of {ports.length} port(s) connected
+        </span>
       </div>
       {stationList.length === 0 ? (
         <p className="empty-state">No stations heard</p>

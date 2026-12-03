@@ -3,7 +3,7 @@ import { create } from 'zustand'
 export interface EventLogEntry {
   time: number
   text: string
-  type: 'chat-in' | 'chat-out' | 'file' | 'gps' | 'raw' | 'frame' | 'ping'
+  type: 'chat-in' | 'chat-out' | 'file' | 'gps' | 'raw' | 'frame' | 'ping' | 'error'
 }
 
 const MAX_EVENTS = 1000

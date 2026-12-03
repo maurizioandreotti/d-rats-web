@@ -6,6 +6,7 @@ import { useConfigStore } from '../store/config-store'
 import { usePortStore } from '../store/port-store'
 import { usePingStore } from '../store/ping-store'
 import { useStationStore } from '../store/station-store'
+import { useEventStore } from '../store/event-store'
 import type { ChatEngine } from '../engine/chat'
 import type { SessionManager } from '../engine/session-mgr'
 import type { DDT2Frame } from '../types'
@@ -64,6 +65,7 @@ describe('StationsList toolbar', () => {
     outgoing.mockClear()
     useStationStore.getState().clearStations()
     usePingStore.getState().clearPings()
+    useEventStore.getState().clearEvents()
     usePortStore.setState({ statuses: {} })
   })
 
@@ -108,6 +110,52 @@ describe('StationsList toolbar', () => {
     await new Promise((r) => setTimeout(r, 700))
     expect(sendPing).not.toHaveBeenCalled()
     expect(outgoing).not.toHaveBeenCalled()
+  })
+
+  it('says in the event log why a request sent nothing', async () => {
+    setPorts(['Radio', 'RAT'])
+    usePortStore.setState({ statuses: { RAT: 'disconnected' } })
+    const { container } = render(<StationsList chatRef={chatRef} sessionMgrRef={sessionMgrRef} />)
+
+    fireEvent.click(screen.getByText('Ping All'))
+    fireEvent.click(screen.getByText('Request All Pos'))
+    await waitFor(() => expect(useEventStore.getState().events).toHaveLength(2))
+
+    const texts = useEventStore.getState().events.map((e) => e.text)
+    expect(texts.some((t) => t === 'Ping All: no connected ports, nothing was written')).toBe(true)
+    expect(texts.some((t) => t === 'Request All Pos: no connected ports, nothing was written')).toBe(true)
+    // The operator can see why without opening the console
+    const portsLine = container.querySelector('.station-list-ports')!
+    expect(portsLine.textContent).toBe('0 of 2 port(s) connected')
+    expect(portsLine.getAttribute('title')).toBe('Requests are only written to connected ports')
+  })
+
+  it('reports a send failure to the event log', async () => {
+    setPorts(['Radio'])
+    usePortStore.setState({ statuses: { Radio: 'connected' } })
+    outgoing.mockRejectedValueOnce(new Error('serial writer is closed'))
+    renderPanel()
+
+    fireEvent.click(screen.getByText('Request All Pos'))
+    await waitFor(() => expect(useEventStore.getState().events).toHaveLength(1))
+
+    const evt = useEventStore.getState().events[0]!
+    expect(evt.type).toBe('error')
+    expect(evt.text).toBe('Request All Pos on Radio failed: serial writer is closed')
+  })
+
+  it('reports a send failure for an individual ping', async () => {
+    setPorts(['Radio'])
+    usePortStore.setState({ statuses: { Radio: 'connected' } })
+    sendPing.mockRejectedValueOnce(new Error('port closed'))
+    useStationStore.getState().updateStation('IW2HJT', { lastHeard: 1000 })
+    const { container } = render(<StationsList chatRef={chatRef} sessionMgrRef={sessionMgrRef} />)
+
+    fireEvent.contextMenu(container.querySelector('.station-item')!)
+    fireEvent.click(screen.getByText('Ping IW2HJT'))
+    await waitFor(() => expect(useEventStore.getState().events).toHaveLength(1))
+    expect(useEventStore.getState().events[0]!.type).toBe('error')
+    expect(useEventStore.getState().events[0]!.text).toBe('Ping IW2HJT failed: port closed')
   })
 
   it('sends on every connected port, not just the first', async () => {

@@ -432,6 +432,8 @@ export function ConfigPanel() {
         <button className="btn btn-secondary" onClick={resetConfig}>
           Reset to Defaults
         </button>
+        {showSaved && <span className="config-saved-badge">✓ Saved</span>}
+        <button className="btn btn-primary btn-sm" onClick={handleApply}>Save</button>
       </div>
     </div>
   )

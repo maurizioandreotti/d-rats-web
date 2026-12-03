@@ -4,7 +4,8 @@ Thank you for considering a contribution. This project ports the legacy D-RATS P
 
 ## Ground Rules (from `AGENTS.md`)
 
-* **Clean-sheet rewrite only**: the Python codebase at `../d-rats/` is *reference/inspiration only*. **No file, snippet, or comment** from it may be committed (not even a translated comment). Implement from protocol understanding.
+* **Clean-sheet rewrite only**: the Python D-RATS codebase (`github.com/ham-radio-software/D-Rats`, or a local `../d-rats/` checkout when one is present) is *reference/inspiration only*. **No file, snippet, or comment** from it may be committed (not even a translated comment). Implement from protocol understanding.
+* **Credit lives in the README, not in file headers**: the protocol behaviour is the reference's — Dan Smith (2008), maintained in Python 3 by John Malmberg (2021–2023), see *Lineage and credit* in `README.md` — but no file here carries their copyright, because no line in these files is theirs. Do not add a copyright header to a source file.
 * **Private repo**: `github.com/maurizioandreotti/d-rats-web` — do not publish forks without permission.
 * **No backend**: the app must remain 100% client-side and work offline after install.
 

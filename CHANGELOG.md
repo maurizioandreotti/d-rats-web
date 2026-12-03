@@ -12,6 +12,7 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 * `ixany` (`src/engine/serial.ts:176`, default on, matching the reference): a character received while in XOFF state releases that state, and is still delivered as data — the flag is about the state, not about dropping bytes.
 * Ports panel: Chunk / Pause / IXANY rows, and the total wait per port that the loop actually sleeps (drain + pause), which is the number the Files tab reports for the selected port.
 * `utils/format.ts`: `formatTime(ts, showUtc)` used by EventLog, ChatPanel, PingPanel, StationsList and SnifferPanel; `displayName(callsign, myName)`.
+* Attribution for where the protocol comes from (#21): a "Lineage and credit" section in `README.md`, a "Protocol lineage" row in the Info panel (`src/components/InfoPanel.tsx`), and one line in `CONTRIBUTING.md` stating that the credit lives there rather than in file headers. Attribution, not a copyright claim: no file, snippet or comment here comes from the reference source.
 
 ### Changed
 * `units` removed from `AppConfig`: nothing read it, and the reference uses it only for GPS distances, which no panel here displays. Persist version `6` drops it from a stored config and fills in the per-port flags and the engine defaults.

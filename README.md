@@ -71,6 +71,14 @@ You don't need your own server or localhost for this — any static host works, 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). For chronicling changes see [CHANGELOG.md](CHANGELOG.md).
 
+## Lineage and credit
+
+The protocol behaviour this app implements — DDT2 framing, the control-channel session handshake, chat, the file-transfer block window, the RPC dictionary format, and the transmit-side timing rules — was established by the reference D-RATS implementation by **Dan Smith** (2008), and maintained and updated for Python 3 by **John Malmberg** (2021–2023). The wire rules this port was verified against (CRC-CCITT `0x1021` with the `& 0x8000` test taken before each shift, the yEnc escape set, `force_delay`, `xoff_limit`, the RPC dict encoding) come from that maintained version.
+
+This repository is an independent reimplementation: no file, snippet or comment here comes from the reference source. The credit above is attribution for the protocol, not a copyright claim on these TypeScript files.
+
+* Reference implementation: [github.com/ham-radio-software/D-Rats](https://github.com/ham-radio-software/D-Rats)
+
 ## License
 
 GNU General Public License v3.0

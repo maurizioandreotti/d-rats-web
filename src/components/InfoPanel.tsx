@@ -41,6 +41,7 @@ export function InfoPanel() {
     { label: 'Version', value: version },
     { label: 'Author', value: 'Maurizio Andreotti' },
     { label: 'License', value: 'GPL-3.0-only' },
+    { label: 'Protocol lineage', value: <a href="https://github.com/ham-radio-software/D-Rats" target="_blank" rel="noopener noreferrer">D-RATS reference — Dan Smith (2008)</a> },
     { label: 'GitHub', value: <a href="https://github.com/maurizioandreotti/d-rats-web" target="_blank" rel="noopener noreferrer">github.com/maurizioandreotti/d-rats-web</a> },
     { label: 'Map data', value: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors</a> },
   ]

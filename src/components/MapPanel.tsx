@@ -5,7 +5,9 @@ import 'leaflet/dist/leaflet.css'
 import { useStationStore } from '../store/station-store'
 import { useConfigStore } from '../store/config-store'
 import { StationStatus } from '../types'
+import type { MapLayerId } from '../types'
 import { toMaidenhead } from '../engine/gps'
+import { MAP_LAYERS, resolveLayer } from '../engine/tiles'
 
 // Blue for own position, matching the map legend.
 const ownIcon = (callsign: string) => new L.DivIcon({
@@ -102,6 +104,7 @@ export function MapPanel() {
   const updateConfig = useConfigStore((s) => s.updateConfig)
 
   const myPosition = config.myPosition
+  const layer = resolveLayer(config.mapLayer)
   const stationList = Object.values(stations).filter((s) => s.position)
 
   const handleDragEnd = useCallback((e: L.LeafletEvent) => {
@@ -113,15 +116,32 @@ export function MapPanel() {
   return (
     <div>
       <h2>Map</h2>
+      <div className="map-toolbar">
+        <label htmlFor="map-layer-select">Map layer</label>
+        <select
+          id="map-layer-select"
+          value={layer.id}
+          onChange={(e) => updateConfig({ mapLayer: e.target.value as MapLayerId })}
+        >
+          {MAP_LAYERS.map((l) => (
+            <option key={l.id} value={l.id}>{l.label}</option>
+          ))}
+        </select>
+      </div>
       <div className="map-container">
         <MapContainer
           center={myPosition ? [myPosition.lat, myPosition.lon] : config.mapCenter}
           zoom={config.mapZoom}
+          maxZoom={layer.maxZoom}
           className="map-inner"
         >
           <TileLayer
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+            // key remounts the layer on change: Leaflet keeps the maxZoom it was
+            // constructed with, so a layer switch has to rebuild the tile layer.
+            key={layer.id}
+            attribution={layer.attribution}
+            url={layer.url}
+            maxZoom={layer.maxZoom}
           />
           <MapController />
           <LocateButton />

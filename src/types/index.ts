@@ -147,6 +147,10 @@ export interface PingInfo {
   timestamp: number
 }
 
+// Keyless tile layers available on the Map tab (#4). The registry with the URL
+// templates, attributions and per-layer max zoom is in engine/tiles.ts.
+export type MapLayerId = 'osm' | 'opentopomap' | 'esri'
+
 export interface AppConfig {
   myCallsign: string
   myName: string
@@ -158,6 +162,9 @@ export interface AppConfig {
   ports: PortConfig[]
   mapCenter: [number, number]
   mapZoom: number
+  // Tile layer picked on the Map tab. Optional because a config persisted before
+  // #4 has no value, and zustand persist merges saved state over the defaults.
+  mapLayer?: MapLayerId
   myPosition?: GPSPosition
   focusCenter?: [number, number]
   autoConnect: boolean

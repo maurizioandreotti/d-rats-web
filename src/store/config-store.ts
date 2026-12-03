@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware'
 import type { AppConfig } from '../types'
 import { DEFAULT_RATFLECTOR_HOST } from './ratflector-list-store'
 import { DEFAULT_FILE_BLOCK_SIZE, DEFAULT_PIPELINE_BLOCKS } from '../engine/file'
+import { DEFAULT_MAP_LAYER } from '../engine/tiles'
 import { DEFAULT_FORCE_DELAY_SECONDS, DEFAULT_WARMUP_IDLE_SECONDS, DEFAULT_WARMUP_LENGTH_BYTES } from '../engine/transmit-gate'
 
 interface ConfigState {
@@ -57,6 +58,7 @@ const DEFAULT_CONFIG: AppConfig = {
   ],
   mapCenter: [41.9, 12.5],
   mapZoom: 8,
+  mapLayer: DEFAULT_MAP_LAYER,
   myPosition: undefined,
   autoConnect: false,
   allowRemoteFileTransfers: true,

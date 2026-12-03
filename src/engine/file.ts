@@ -12,9 +12,9 @@ import { isWritableName } from './local-files'
 // Default D-RATS Python values (config_defaults.py: ddt_block_size=512, ddt_block_outlimit=4).
 // These match what a standard D-RATS peer expects — the block size is NOT negotiated on the
 // wire, so both sides MUST agree. We use the Python defaults to maximize compatibility.
-// IMPORTANT: These values are hard-coded to bypass UI config - we've observed that
-// config changes don't reliably apply to the running engine. This ensures consistent
-// behavior across test environments and real deployments.
+// These are only the fallback defaults: the configured values do reach the engine, through
+// setBlockParams() at init and again whenever the config changes (useDratsEngine.ts). So the
+// UI is not bypassed, and a field test can lower the block size on both sides.
 export const DEFAULT_FILE_BLOCK_SIZE = 512
 export const FILE_BLOCK_SIZE_MIN = 32
 export const FILE_BLOCK_SIZE_MAX = 4096

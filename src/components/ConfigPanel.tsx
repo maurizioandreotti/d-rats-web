@@ -408,6 +408,8 @@ export function ConfigPanel() {
         <p className="help-text">
           D-RATS checks this list before the password, so a station that is not on it is refused
           even with the right password. Blank is the reference default and denies every remote delete.
+          Entries are matched exactly as written, so "IW2HJT, IW3ABC" matches only the first one: the
+          space after the comma is part of the entry.
         </p>
         <div className="form-row">
           <label htmlFor="delete-passwd">Remote Delete Password</label>
@@ -416,9 +418,14 @@ export function ConfigPanel() {
             type="password"
             value={config.remoteDeletePassword}
             onChange={(e) => updateConfig({ remoteDeletePassword: e.target.value })}
-            placeholder="Blank disables remote delete"
+            placeholder="Blank means the password is not checked"
           />
         </div>
+        <p className="help-text">
+          Blank does not disable remote delete — it skips this check, which is what the reference does.
+          With a blank password any password is accepted for a station already on the list above, so the
+          allow list is the only guard. Set a password here, or keep the list blank.
+        </p>
       </div>
 
       <div className="button-row">

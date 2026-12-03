@@ -263,7 +263,11 @@ describe('RPC file list + pull end-to-end', () => {
     expect(result).toEqual({ ok: false, message: 'File not found (missing.bin)' })
   })
 
-  it('rejects a remote delete when no password is configured', async () => {
+  // A blank configured password is not a disabled delete, it is a skipped check: the reference only
+  // compares the password when one is configured, so with a blank password any password is accepted
+  // for a station already on the allow list, and the allow list is the only guard left. This engine
+  // used to deny on a blank password, which refused requests a real D-RATS peer accepts.
+  it('accepts any password when none is configured, because the reference skips the check', async () => {
     const stationA = makeLinkedStation('W2KKK')
     const stationB = makeLinkedStation('W2LLL')
     link(stationA, stationB)
@@ -271,11 +275,29 @@ describe('RPC file list + pull end-to-end', () => {
     stationB.rpc.setFileProvider(
       makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
     )
-    // No setDeletePassword() call — matches the "blank disables remote delete" default.
+    // No setDeletePassword() call — the shipped default is blank.
     stationB.rpc.setDeleteAllowList(() => 'W2KKK')
 
     const result = await stationA.rpc.deleteFile('W2LLL', 'keep.me', 'anything')
-    expect(result).toEqual({ ok: false, message: 'Access denied (Incorrect Password)' })
+    expect(result).toEqual({ ok: true, message: 'File keep.me deleted' })
+  }, 10000)
+
+  // Entries are matched exactly as written, with no trimming, which is what the reference does: a
+  // list typed as "IW2HJT, IW3ABC" contains " IW3ABC" and matches only the first callsign. The same
+  // string behaves the same way on the peer, so a field test can blame the config string itself.
+  it('matches an allow-list entry exactly as written, so an entry with a leading space does not match', async () => {
+    const stationA = makeLinkedStation('W2ZRA')
+    const stationB = makeLinkedStation('W2ZRB')
+    link(stationA, stationB)
+
+    stationB.rpc.setFileProvider(
+      makeFileProvider([{ name: 'keep.me', info: '1 B', data: new Uint8Array([1]) }]),
+    )
+    stationB.rpc.setDeleteAllowList(() => 'W2ZQZ, W2ZRA')
+    stationB.rpc.setDeletePassword(() => 'secret')
+
+    const result = await stationA.rpc.deleteFile('W2ZRB', 'keep.me', 'secret')
+    expect(result).toEqual({ ok: false, message: 'Access denied for W2ZRA' })
   }, 10000)
 
   // The order `rpc_file_delete()` uses is the answer a real peer sees: `delete_from` first, then

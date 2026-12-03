@@ -155,8 +155,11 @@ export class RPCEngine {
     this.pullGate = gate
   }
 
-  // Matches D-RATS's remote_admin_passwd — an empty configured password
-  // means remote delete is always rejected, regardless of what's sent.
+  // Matches the reference's remote_admin_passwd. A blank configured password does not disable the
+  // check, it skips it: the reference only compares when one is configured, so a blank password
+  // means any password is accepted for a station already on the allow list, and the allow list is
+  // the only guard left. Treating blank as an absolute refusal — which this setter used to do —
+  // refused requests a real D-RATS peer accepts.
   setDeletePassword(getPassword: () => string): void {
     this.deletePassword = getPassword
   }
@@ -166,6 +169,9 @@ export class RPCEngine {
   // even with the right password, and the shipped default is empty — `"".upper().split(",")` is
   // `[""]`, which no callsign matches, so an unconfigured install denies every remote delete.
   // Enforcing only the password, as this engine used to, accepts requests D-RATS would refuse.
+  // Entries are compared exactly as written, with no trimming, because that is what the reference
+  // does: a list typed as "IW2HJT, IW3ABC" matches only the first callsign on both sides. Keeping
+  // the asymmetry visible is what lets a field log blame the config string instead of the wire.
   setDeleteAllowList(getAllowList: () => string): void {
     this.deleteAllowList = getAllowList
   }
@@ -295,8 +301,12 @@ export class RPCEngine {
         return { rc: `Access denied for ${requester}` }
       }
 
+      // The password is only compared when one is configured. A blank configured password means the
+      // check is skipped, not that delete is disabled — so a station on the allow list can delete
+      // with any password, and the allow list is the only thing standing. This engine used to deny
+      // on a blank password, which refused requests a real D-RATS peer accepts.
       const configured = this.deletePassword?.() ?? ''
-      if (!configured || args.passwd !== configured) return { rc: 'Access denied (Incorrect Password)' }
+      if (configured && args.passwd !== configured) return { rc: 'Access denied (Incorrect Password)' }
 
       // A peer-supplied name is not a path — the same rule the Local pane applies before writing,
       // and the reference's own guard before `os.remove()`.
@@ -335,6 +345,10 @@ export class RPCEngine {
     // A real D-RATS peer answers a successful delete with "File <name> deleted", not "OK"
     // (`d_rats/rpc.py:954`), so checking only "OK" reported a delete that worked as an error.
     const ok = rc === 'OK' || /^File .* deleted$/.test(rc)
+    // Every branch of the peer's delete handler produces an answer, so a rejection from `submit()`
+    // is never a denial: it means the request never reached that station, or that station did not
+    // answer it. The two are different faults and the Events line has to keep them apart — only one
+    // of them is a config problem on the peer.
     return { ok, message: rc }
   }
 

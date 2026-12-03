@@ -123,17 +123,26 @@ export function RemoteBrowser({
     setBusy('delete')
     try {
       const result = await rpcRef.current.deleteFile(station, selectedFile, password, port || undefined)
-      if (result.ok) {
-        setSelectedFile(null)
-        const files = await rpcRef.current.listFiles(station, port || undefined)
-        setConnected(station, files)
-      } else {
-        useEventStore.getState().addEvent({
-          time: Date.now(),
-          text: `[RPC] Delete "${selectedFile}" on ${station} failed: ${result.message}`,
-          type: 'frame',
-        })
-      }
+      useEventStore.getState().addEvent({
+        time: Date.now(),
+        text: result.ok
+          ? `[RPC] Delete "${selectedFile}" on ${station} accepted: ${result.message}`
+          : `[RPC] Delete "${selectedFile}" on ${station} failed: ${result.message}`,
+        type: 'frame',
+      })
+      if (!result.ok) return
+      setSelectedFile(null)
+      const files = await rpcRef.current.listFiles(station, port || undefined)
+      setConnected(station, files)
+    } catch (err) {
+      // A delete that never answers is a rejection, not a `result`, so without this the pane showed
+      // nothing at all after 30 s and the only trace was the console — which is exactly what
+      // "the Delete button does nothing" looks like from the UI. Same shape as handleDownload.
+      useEventStore.getState().addEvent({
+        time: Date.now(),
+        text: `[RPC] Delete "${selectedFile}" on ${station} failed: ${err instanceof Error ? err.message : String(err)}`,
+        type: 'error',
+      })
     } finally {
       setBusy(null)
     }

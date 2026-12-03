@@ -58,7 +58,7 @@ The Files tab is a two-pane explorer, matching D-RATS's own layout:
 - **Station** dropdown is restricted to already-heard stations — you can't browse a station you haven't heard from.
 - **Connect** lists that station's shared files via RPC; once connected it becomes **Refresh** to re-fetch the same listing without disconnecting first.
 - **Download** pulls the selected remote file (RPC pull → triggers a real file transfer back to you, which shows up in the Transfers list above once it arrives).
-- **Delete** removes a file from the *remote* station, gated by a password you're prompted for — only works if that station has a delete password configured (see [Config](#config)).
+- **Delete** removes a file from the *remote* station, after a confirmation and the password prompt. It works only if that station has your callsign on its "Allow file deletes from" list — that list is checked before the password (see [Config](#config)). Whatever the peer answers is written to the Event Log, including a refusal and a 30 s timeout with no answer.
 - The station/port selection and current listing persist across tab switches (they live in a store, not component state).
 
 ### Wire protocol notes
@@ -66,13 +66,13 @@ The Files tab is a two-pane explorer, matching D-RATS's own layout:
 - File content is compressed **once, as a whole file**, before being sliced into transport blocks — matching D-RATS exactly (`zlib.compress()` over the whole file up front; the receiver concatenates every block first and inflates once at the end). This is *not* the same as the generic per-frame DDT2 compression flag.
 - Every incoming file offer is auto-accepted immediately — D-RATS has no manual accept/reject gate at all, and waiting on a human click was actually racing the sender's own timeout.
 - Any transfer in progress can be cancelled with the **Abort** button, which takes effect immediately rather than waiting out whatever retry/timeout is currently in flight.
-- Remote file listing/pull/delete is `RPCFileListJob`/`RPCPullFileJob`/`RPCDeleteFileJob` over a fixed RPC session slot (no control-channel negotiation needed). Pulls are gated by the "Remote file transfers" checkbox; deletes by the configured password.
+- Remote file listing/pull/delete is `RPCFileListJob`/`RPCPullFileJob`/`RPCDeleteFileJob` over a fixed RPC session slot (no control-channel negotiation needed). Pulls are gated by the "Remote file transfers" checkbox; deletes by the allow list first and only then by the password. Every branch of the peer's delete handler answers, so a timeout is not a refusal — it means no answer arrived.
 
 ## Config
 
 - **Station**: callsign, name, sign-on/off messages, ping reply text, auto-connect at launch
 - **Map**: your position (lat/lon, or pick it on an inline map), default zoom
-- **File Transfer**: shared folder picker, "Remote file transfers" toggle (gates other stations pulling from you), remote delete password (blank disables remote delete entirely)
+- **File Transfer**: shared folder picker, "Remote file transfers" toggle (gates other stations pulling from you), "Allow file deletes from" list, remote delete password. A blank password does not disable delete, it skips the password check — so the allow list is the only guard when the password is blank, and a blank allow list denies every remote delete.
 - **Apply** button gives a "✓ Saved" confirmation — every field actually saves instantly as you type; this just confirms it, it isn't a separate commit step
 - Export/Import config as JSON, or reset to defaults
 

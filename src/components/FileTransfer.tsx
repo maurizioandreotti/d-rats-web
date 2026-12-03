@@ -8,7 +8,7 @@ import { useLocalFilesStore } from '../store/local-files-store'
 import { useEventStore } from '../store/event-store'
 import type { FileTransferEngine } from '../engine/file'
 import type { RPCEngine } from '../engine/rpc'
-import { formatFileSize as formatSize } from '../utils/format'
+import { formatFileSize as formatSize, shortCause } from '../utils/format'
 import { clampBlocksize, clampPipelineBlocks, windowBlocksFor } from '../engine/file'
 import { clampForceDelay, clampWarmupIdleSeconds, clampWarmupLength } from '../engine/transmit-gate'
 import { txPacingFromConfig } from '../engine/tx-pacing'
@@ -51,16 +51,6 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   const delayText = forceDelay < 0 ? `0.5–${Math.abs(forceDelay)} s` : forceDelay > 0 ? `${forceDelay} s` : 'no wait'
   const warmupText = warmupIdle > 0 ? `after ${warmupIdle} s idle` : 'at connect only'
 
-  // The write pacing is per port, so this line names the port it describes (the same selector the two
-  // panes use). Shown as the clamped values plus the drain time, because the wait the loop sleeps is
-  // what decides whether a block is fully on the air before the next one is written.
-  const pacingPort = config.ports.find((p) => p.name === port && p.type === 'serial')
-    ?? config.ports.find((p) => p.type === 'serial')
-  const pacing = pacingPort?.serial ? txPacingFromConfig(pacingPort.serial) : null
-  const framingText = pacingPort?.serial
-    ? `${pacingPort.serial.baudRate} ${pacingPort.serial.dataBits}${pacingPort.serial.parity === 'none' ? 'N' : pacingPort.serial.parity[0]}${pacingPort.serial.stopBits}`
-    : ''
-
   // Shared between the Local pane (Upload target) and the Remote pane
   // (Connect/Download/Delete target) — one station selector drives both,
   // matching D-RATS's single Files tab. Lives in rpc-store, not component
@@ -70,6 +60,17 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   const setStation = useRpcStore((s) => s.setSelectedStation)
   const port = useRpcStore((s) => s.selectedPort)
   const setPort = useRpcStore((s) => s.setSelectedPort)
+
+  // The write pacing is per port, so this line names the port it describes (the same selector the two
+  // panes use). Shown as the clamped values plus the drain time, because the wait the loop sleeps is
+  // what decides whether a block is fully on the air before the next one is written. It has to read the
+  // selected port, so it comes after the rpc-store reads above.
+  const pacingPort = config.ports.find((p) => p.name === port && p.type === 'serial')
+    ?? config.ports.find((p) => p.type === 'serial')
+  const pacing = pacingPort?.serial ? txPacingFromConfig(pacingPort.serial) : null
+  const framingText = pacingPort?.serial
+    ? `${pacingPort.serial.baudRate} ${pacingPort.serial.dataBits}${pacingPort.serial.parity === 'none' ? 'N' : pacingPort.serial.parity[0]}${pacingPort.serial.stopBits}`
+    : ''
 
   useEffect(() => {
     if (!port && connectedPorts.length > 0) setPort(connectedPorts[0]!.name)
@@ -81,7 +82,10 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
       // no transfer for it yet, so there is nothing to cancel on the wire — Stop just
       // drops the pending row.
       if (sessionId !== -1) fileRef.current?.cancelTransfer(sessionId)
-      updateTransfer(id, { state: 'error', timestamp: Date.now() })
+      // A Stop is our own action, not a link failure, and the row has to say which. Without this the
+      // Files tab shows a red `error` for something the operator did, and a field log reads it as a
+      // peer that stopped answering.
+      updateTransfer(id, { state: 'error', timestamp: Date.now(), cause: 'stopped by the operator' })
     },
     [fileRef, updateTransfer],
   )
@@ -198,6 +202,11 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
             </div>
             <div className="transfer-state">
               {t.state}
+              {t.cause && (
+                <span className="transfer-cause" title={t.cause}>
+                  {shortCause(t.cause)}
+                </span>
+              )}
               {t.resumedFrom ? (
                 <span className="transfer-hint">
                   resumed from {formatSize(t.resumedFrom)} kept in the shared folder from an earlier attempt

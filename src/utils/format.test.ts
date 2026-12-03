@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { formatTime, displayName } from './format'
+import { formatTime, displayName, errorText, shortCause } from './format'
 
 // The audit rule this test protects: a Config-panel field has to decide something. `showUtc` decides
 // the clock every panel prints, so the panels have to go through this function rather than calling
@@ -29,5 +29,36 @@ describe('displayName', () => {
   it('shows only the callsign when the name is empty', () => {
     // A config field that is empty must not become an empty parenthetical in the chat line.
     expect(displayName('IZ2LXI-P', '')).toBe('IZ2LXI-P')
+  })
+})
+
+// Issue #22: the transfer row has to carry the fact that made it red, because the Files tab is the
+// tab a field test reads while the transfer is running. These two functions are the whole difference
+// between a row that says `error` and a row that says what happened.
+describe('errorText', () => {
+  it('keeps the message of a caught Error', () => {
+    expect(errorText(new Error('RPC RPCDeleteFileJob to IW2LXI timed out after 30s'))).toBe(
+      'RPC RPCDeleteFileJob to IW2LXI timed out after 30s',
+    )
+  })
+
+  it('renders a non-Error as readable text rather than an object', () => {
+    // The peer's refusal arrives as a string, not as an Error, and it is the fact the row has to show.
+    expect(errorText('Access denied (Incorrect Password)')).toBe('Access denied (Incorrect Password)')
+    expect(errorText(undefined)).toBe('undefined')
+  })
+})
+
+describe('shortCause', () => {
+  it('keeps the clause that names the fact and leaves the evidence in the title', () => {
+    const cause =
+      'no data block from IW2HJT within 90s of our answer (spans attributed to this session could not be read)'
+    expect(shortCause(cause)).toBe('no data block from IW2HJT within 90s of our answer')
+  })
+
+  it('does not return an empty row when the cause begins with the evidence', () => {
+    expect(shortCause('(truncated x1) one frame arrived on this session')).toBe(
+      '(truncated x1) one frame arrived on this session',
+    )
   })
 })

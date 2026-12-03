@@ -861,6 +861,17 @@
   text-transform: none;
 }
 
+/* The fact that made the row red, kept on the row itself so the Files tab can be read while a
+   transfer is still running. The full sentence lives in the title attribute, because the engine's
+   wording is long and the row has to stay readable. */
+.transfer-cause {
+  display: block;
+  color: var(--error);
+  text-transform: none;
+  font-size: 10px;
+  margin-top: 2px;
+}
+
 /* ---------- File Explorer (Local/Remote) ---------- */
 .file-explorer {
   display: flex;

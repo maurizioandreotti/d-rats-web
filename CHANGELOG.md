@@ -13,6 +13,7 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 * Ports panel: Chunk / Pause / IXANY rows, and the total wait per port that the loop actually sleeps (drain + pause), which is the number the Files tab reports for the selected port.
 * `utils/format.ts`: `formatTime(ts, showUtc)` used by EventLog, ChatPanel, PingPanel, StationsList and SnifferPanel; `displayName(callsign, myName)`.
 * Attribution for where the protocol comes from (#21): a "Lineage and credit" section in `README.md`, a "Protocol lineage" row in the Info panel (`src/components/InfoPanel.tsx`), and one line in `CONTRIBUTING.md` stating that the credit lives there rather than in file headers. Attribution, not a copyright claim: no file, snippet or comment here comes from the reference source.
+* The transfer row carries the failure cause (#22): `FileTransferItem.cause` is written by the engine's failure callback and by the paths that catch an error (Local-pane Upload, Remote-pane Download), and the Files tab shows it under the row. A Stop by the operator is recorded as `stopped by the operator`, so a red row does not read as a link failure. The clause goes on the row, the full engine sentence in `title`.
 
 ### Changed
 * `units` removed from `AppConfig`: nothing read it, and the reference uses it only for GPS distances, which no panel here displays. Persist version `6` drops it from a stored config and fills in the per-port flags and the engine defaults.
@@ -21,6 +22,7 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 * `signOffMessage` is sent as a status on disconnect, before the port closes.
 * The Events TX line is printed after the bytes have been handed to the driver (`src/engine/session-mgr.ts:313`), not when the frame was queued. With write-side pacing the two can be seconds apart, and a field log that prints the line at queue time reads as "we sent it" while the link was still carrying the previous block.
 * The Ports panel states that the app does not assert PTT itself: DTR/RTS are asserted once at connect and there is no per-burst key control. The reference's `compat_delay` flush is deliberately not ported — Web Serial exposes no such flush, and the configured pause is the part that actually applies here.
+* The Files tab's pacing line reads the selected port, so it moved after the `rpc-store` reads: as first written it read `port` before that variable existed, which is a `ReferenceError` in the browser and the whole tab would not render. `src/components/FileTransfer.test.tsx` is the test that caught it.
 
 ## [0.1.2] — 2026-05-11
 * PWA: `vite-plugin-pwa` `autoUpdate`, workbox cache for `**/*.{js,css,html,svg,png,ico,json}` and OSM tiles `CacheFirst` 30 d (`vite.config.ts:8`).

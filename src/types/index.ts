@@ -94,6 +94,13 @@ export interface FileTransferItem {
   // to say where the bytes went, because "100%" on a download that still needs a click is
   // not a finished download.
   savedTo?: string
+  // Why the row is in `error`, kept on the row itself. The engine already produces this
+  // string (`file.ts`'s failure callback) and the components already hold the error they
+  // caught; without it the Files tab shows `error` and the fact lives only in the Events tab,
+  // which is the tab nobody looks at while a transfer is running. The wording is the engine's,
+  // never reformulated here, so a field log reads the same sentence in both tabs. A Stop by
+  // the operator is a different fact and is recorded as such.
+  cause?: string
   // The two numbers the reference's own status line shows and a field test compares against:
   // bytes/s measured since the transfer started, and the blocks put on the air again. A row
   // that reads "0% (0 B/s) (23 retries)" is a link losing blocks; one that reads

@@ -107,6 +107,7 @@ interface FileTransferItem {
   direction: 'send' | 'receive'
   state: 'negotiating' | 'offer' | 'awaiting-response' | 'transferring' | 'complete' | 'error'
   station: string; timestamp: number
+  cause?: string   // why the row is in `error`, kept on the row itself (#22)
 }
 ```
 
@@ -962,6 +963,14 @@ function formatFileSize(bytes:number): string
 function displayName(callsign:string, name:string): string
 // `config.myName` when it is set, otherwise the callsign — the label the reference shows next to
 // the station name in its own window.
+
+function errorText(err:unknown): string
+// The message a component caught, as readable text. A row that goes red without keeping this loses
+// the fact that made it red (`src/components/FileTransfer.test.tsx`, #22).
+
+function shortCause(cause:string): string
+// The clause before the parentheses — the part the transfer row shows; the full engine sentence
+// stays in the row's `title`.
 ```
 
 ---

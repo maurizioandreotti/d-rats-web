@@ -20,3 +20,19 @@ export function formatFileSize(bytes: number): string {
 export function displayName(callsign: string, name: string): string {
   return name ? `${callsign} (${name})` : callsign
 }
+
+// The row has to stay readable while a transfer is running, so it shows the clause that names the
+// fact — the part before the parentheses that list the evidence — and the full sentence goes in the
+// title. The wording is the engine's, so nothing here re-explains it.
+export function shortCause(cause: string): string {
+  const clause = cause.split('(')[0]!.trim()
+  return clause || cause
+}
+
+// The cause a row shows has to be the sentence the engine or the caught error produced. A component
+// that catches an error and marks the row red without keeping the text loses the fact that made it
+// red, and `String(err)` on a non-Error is not a fact either — so this is the one place that decides
+// how an error becomes readable text.
+export function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}

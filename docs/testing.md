@@ -29,7 +29,8 @@ All protocol layers are tested **in-memory** without serial/WebSocket:
 | `port-flags.test.ts` | Each per-port flag decides something the engine does (`sniff`, `raw`, `flowControl`, `ixany`, the pacing pair), and a config change reaches a transport that is already connected | `TransportManager.registerSerialTransport()` + `applyPortFlags()` against a serial stub — the production wiring, no test-only API |
 | `tx-pacing.test.ts` | The drain estimate counts the start bit (8N1 = 10 bits/byte), the clamps match the ranges the panel offers, `totalMs` is the wait the loop actually sleeps, a port without framing still gets the configured pause, and the wait falls **between** chunks and not after the last one | Pure functions + `registerSerialTransport()` against a stub that records when each piece was written |
 | `sniffer-store.test.ts` | `addPacket` is gated by the port's `sniff` flag | Store + `currentPortFlags()` against the default config |
-| `format.test.ts` | `formatTime()` prints the clock `showUtc` asks for; `displayName()` falls back to the callsign | Pure functions |
+| `format.test.ts` | `formatTime()` prints the clock `showUtc` asks for; `displayName()` falls back to the callsign; `errorText()` keeps the message a component caught; `shortCause()` keeps the clause the row shows | Pure functions |
+| `FileTransfer.test.tsx` | The transfer row carries its cause: the row shows the clause and keeps the engine's full sentence in `title`, and a Stop records `stopped by the operator` instead of reading as a peer that stopped answering | jsdom render of `FileTransfer` with stub engine refs, store seeded with one row |
 | `config-coverage.test.ts` | No config field is write-only: each one is read outside the type and the store, `SerialConfig` fields included (`nestedInterfaceFields()`); the migration clamps the engine values and drops `units` | Reads `src/types/index.ts` and walks `src/` for each field name |
 
 ## Writing New Tests

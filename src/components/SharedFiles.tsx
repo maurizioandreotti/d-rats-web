@@ -4,7 +4,7 @@ import { useFileStore } from '../store/file-store'
 import { useConfigStore } from '../store/config-store'
 import { useEventStore } from '../store/event-store'
 import { isSupported, readFolderFile } from '../engine/local-files'
-import { formatFileSize } from '../utils/format'
+import { errorText, formatFileSize } from '../utils/format'
 import type { FileTransferEngine } from '../engine/file'
 
 interface SharedFilesProps {
@@ -91,10 +91,11 @@ export function SharedFiles({ fileRef, station }: SharedFilesProps) {
         updateTransfer(id!, { sessionId, ...(compressedSize !== undefined ? { size: compressedSize } : {}) })
       })
     } catch (err) {
-      if (id) updateTransfer(id, { state: 'error', timestamp: Date.now() })
+      const cause = errorText(err)
+      if (id) updateTransfer(id, { state: 'error', timestamp: Date.now(), cause })
       useEventStore.getState().addEvent({
         time: Date.now(),
-        text: `[File] Upload to ${station} failed: ${err instanceof Error ? err.message : String(err)}`,
+        text: `[File] Upload to ${station} failed: ${cause}`,
         type: 'frame',
       })
     } finally {

@@ -4,6 +4,7 @@ import { useEventStore } from '../store/event-store'
 import { useFileStore } from '../store/file-store'
 import type { RPCEngine } from '../engine/rpc'
 import type { PortConfig } from '../types'
+import { errorText } from '../utils/format'
 
 interface RemoteBrowserProps {
   rpcRef: React.MutableRefObject<RPCEngine | null>
@@ -89,7 +90,10 @@ export function RemoteBrowser({
 
     try {
       const result = await rpcRef.current.pullFile(station, selectedFile, port || undefined)
-      if (!result.ok) updateTransfer(id, { state: 'error', timestamp: Date.now() })
+      // The refusal the peer gave is the fact the row has to carry. A row that only says `error`
+      // cannot be read after the fact without the Events tab, and a refused pull and a download that
+      // stalled on the air are different failures.
+      if (!result.ok) updateTransfer(id, { state: 'error', timestamp: Date.now(), cause: result.message })
       useEventStore.getState().addEvent({
         time: Date.now(),
         text: result.ok
@@ -98,10 +102,11 @@ export function RemoteBrowser({
         type: 'frame',
       })
     } catch (err) {
-      updateTransfer(id, { state: 'error', timestamp: Date.now() })
+      const cause = errorText(err)
+      updateTransfer(id, { state: 'error', timestamp: Date.now(), cause })
       useEventStore.getState().addEvent({
         time: Date.now(),
-        text: `[RPC] Download "${selectedFile}" from ${station} failed: ${err instanceof Error ? err.message : String(err)}`,
+        text: `[RPC] Download "${selectedFile}" from ${station} failed: ${cause}`,
         type: 'frame',
       })
     } finally {

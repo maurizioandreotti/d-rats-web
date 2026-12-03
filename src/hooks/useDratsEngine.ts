@@ -299,11 +299,14 @@ export function useDratsEngine() {
     // Only the receive side reports a cause, because its wait runs detached from any
     // caller that could catch an error; the send side still throws to whoever created
     // the row. What this adds is the reason a transfer sits at 0% instead of closing
-    // silently after the idle window.
+    // silently after the idle window — and the same sentence is kept on the row, so the
+    // Files tab can be read while the transfer is running instead of after the fact.
     fileTransfer.setOnFailure((sessionId, station, reason) => {
       const store = useFileStore.getState()
       const existing = store.transfers.find((t) => t.sessionId === sessionId)
-      if (existing) store.updateTransfer(existing.id, { state: 'error', timestamp: Date.now() })
+      if (existing) {
+        store.updateTransfer(existing.id, { state: 'error', timestamp: Date.now(), cause: reason })
+      }
       useEventStore.getState().addEvent({
         time: Date.now(),
         text: `[File] Transfer with ${station} stopped: ${reason}`,

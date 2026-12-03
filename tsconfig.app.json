@@ -4,7 +4,9 @@
     "target": "es2023",
     "lib": ["ES2023", "DOM", "WebWorker"],
     "module": "esnext",
-    "types": ["vite/client"],
+    // "node" is here for the config-coverage audit test, which reads the source tree to check that
+    // every AppConfig field has a consumer. Nothing in the app code uses node APIs.
+    "types": ["vite/client", "node"],
     "allowArbitraryExtensions": true,
     "skipLibCheck": true,
 

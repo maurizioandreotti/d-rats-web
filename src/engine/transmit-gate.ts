@@ -1,5 +1,5 @@
 import { MAGIC_UNCOMPRESSED, SESSION_CONTROL } from './ddt2'
-import type { DDT2Frame } from '../types'
+import type { AppConfig, DDT2Frame } from '../types'
 
 // The two transmit-side rules the reference has and this port did not. Neither is part of the
 // wire format — they are about the radio: the transmitter takes time from key-up before its
@@ -58,6 +58,17 @@ export function clampWarmupLength(value: number): number {
     WARMUP_LENGTH_MAX,
     Math.max(WARMUP_LENGTH_MIN, Math.round(value / 8) * 8),
   )
+}
+
+// Config → engine, in one place. The Config panel clamps through these same functions, so the number
+// on screen is the number the gate uses; a value that arrives here from a persisted config is clamped
+// the same way, which is what keeps a stored value from being outside the range a real peer expects.
+export function gateOptionsFromConfig(config: AppConfig): TransmitGateOptions {
+  return {
+    forceDelaySeconds: clampForceDelay(config.forceDelaySeconds),
+    warmupIdleSeconds: clampWarmupIdleSeconds(config.warmupIdleSeconds),
+    warmupLengthBytes: clampWarmupLength(config.warmupLengthBytes),
+  }
 }
 
 // The reference's rule for the wait before a burst. Kept as a pure function so a field test can

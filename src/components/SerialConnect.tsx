@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect, useMemo } from 'react'
 import { useConfigStore } from '../store/config-store'
 import { usePortStore } from '../store/port-store'
 import { useRatflectorListStore, DEFAULT_RATFLECTOR_HOST, VERIFIED_AT } from '../store/ratflector-list-store'
-import type { PortConfig } from '../types'
+import type { FlowControlMode, PortConfig } from '../types'
 
 interface SerialConnectProps {
   onConnect: (name: string, config: PortConfig) => Promise<void>
@@ -179,6 +179,40 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
                   ? `Connected${port.type === 'serial' ? ` at ${port.settings} baud` : ` to ${port.ratflector?.host}:${port.ratflector?.port}`}`
                   : msg || (status === 'disconnected' ? (port.type === 'ratflector' ? 'Run: python3 ratflector-bridge.py' : 'Not connected') : status)}
               </div>
+              {port.type === 'serial' && port.serial && (
+                <div className="port-flags">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={port.sniff}
+                      onChange={(e) => updatePort(i, { sniff: e.target.checked })}
+                    />
+                    Sniff
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={port.raw}
+                      onChange={(e) => updatePort(i, { raw: e.target.checked })}
+                    />
+                    Raw text
+                  </label>
+                  <label>
+                    Flow control
+                    <select
+                      value={port.serial.flowControl}
+                      onChange={(e) =>
+                        updatePort(i, {
+                          serial: { ...port.serial!, flowControl: e.target.value as FlowControlMode },
+                        })
+                      }
+                    >
+                      <option value="xon/xoff">XON/XOFF</option>
+                      <option value="none">None</option>
+                    </select>
+                  </label>
+                </div>
+              )}
               {port.type === 'serial' && port.serial && !isConnected && (
                 <div className="port-serial-config">
                   <select
@@ -213,6 +247,19 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
           )
         })}
       </div>
+
+      <p className="help-text">
+        These flags are read at the moment they are used, so a change applies to a port that is already
+        connected. Sniff decides whether this port's bytes reach the Sniffer panel; Raw text decides
+        whether bytes that do not form a decodable DDT2 frame are handled as chat text; Flow control
+        decides whether 0x11/0x13 in what arrives are control bytes or data. They are columns of the
+        reference's radio panel, so they are shown for serial ports only: a ratflector port has no text
+        path, and its packets are not captured.
+      </p>
+      <p className="help-text">
+        Raw text is off by default. That is a change from the previous build, where text from a peer that
+        does not frame was always shown in chat: now it is shown only for a port with the box ticked.
+      </p>
 
       {showAdd && (
         <div className="panel-card">

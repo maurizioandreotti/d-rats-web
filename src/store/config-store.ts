@@ -1,10 +1,22 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import type { AppConfig } from '../types'
+import type { AppConfig, PortConfig } from '../types'
 import { DEFAULT_RATFLECTOR_HOST } from './ratflector-list-store'
-import { DEFAULT_FILE_BLOCK_SIZE, DEFAULT_PIPELINE_BLOCKS } from '../engine/file'
+import {
+  DEFAULT_FILE_BLOCK_SIZE,
+  DEFAULT_PIPELINE_BLOCKS,
+  clampBlocksize,
+  clampPipelineBlocks,
+} from '../engine/file'
 import { DEFAULT_MAP_LAYER } from '../engine/tiles'
-import { DEFAULT_FORCE_DELAY_SECONDS, DEFAULT_WARMUP_IDLE_SECONDS, DEFAULT_WARMUP_LENGTH_BYTES } from '../engine/transmit-gate'
+import {
+  DEFAULT_FORCE_DELAY_SECONDS,
+  DEFAULT_WARMUP_IDLE_SECONDS,
+  DEFAULT_WARMUP_LENGTH_BYTES,
+  clampForceDelay,
+  clampWarmupIdleSeconds,
+  clampWarmupLength,
+} from '../engine/transmit-gate'
 
 interface ConfigState {
   config: AppConfig
@@ -15,7 +27,7 @@ interface ConfigState {
   resetConfig: () => void
 }
 
-const CURRENT_VERSION = 5
+const CURRENT_VERSION = 6
 
 const DEFAULT_CONFIG: AppConfig = {
   myCallsign: '',
@@ -23,7 +35,6 @@ const DEFAULT_CONFIG: AppConfig = {
   signOnMessage: '',
   signOffMessage: '',
   pingInfo: '',
-  units: 'imperial',
   showUtc: false,
   ports: [
     {
@@ -74,6 +85,36 @@ const DEFAULT_CONFIG: AppConfig = {
   warmupLengthBytes: DEFAULT_WARMUP_LENGTH_BYTES,
 }
 
+// Exported so the audit test can assert what the migration does. Two things happen here:
+//
+// - `units` is dropped. It was the only field with no consumer, and the reference uses it only for
+//   GPS distances, which nothing here displays. A stored config from before v6 still carries it, so
+//   without this the value would come back as a field that changes nothing.
+// - The per-port flags and the engine defaults are filled in for a stored config that predates them,
+//   rather than left undefined, because the gates read them on every byte.
+export function migrateConfig(persisted: unknown): { config: AppConfig } {
+  const stored = (persisted as { config?: Partial<AppConfig> })?.config
+  const merged: Record<string, unknown> = { ...DEFAULT_CONFIG, ...stored }
+  delete merged.units
+
+  merged.blockSizeBytes = clampBlocksize(Number(merged.blockSizeBytes))
+  merged.pipelineBlocks = clampPipelineBlocks(Number(merged.pipelineBlocks))
+  merged.forceDelaySeconds = clampForceDelay(Number(merged.forceDelaySeconds))
+  merged.warmupIdleSeconds = clampWarmupIdleSeconds(Number(merged.warmupIdleSeconds))
+  merged.warmupLengthBytes = clampWarmupLength(Number(merged.warmupLengthBytes))
+  merged.ports = ((stored?.ports as PortConfig[]) ?? DEFAULT_CONFIG.ports).map((p) => ({
+    ...p,
+    sniff: p.sniff ?? false,
+    raw: p.raw ?? false,
+    serial: p.serial ? { ...p.serial, flowControl: p.serial.flowControl ?? 'xon/xoff' } : p.serial,
+  }))
+
+  // Through `unknown`: `merged` is the shape a v5 or older install stored, which is AppConfig plus
+  // whatever extra keys it had. Asserting it as AppConfig directly would be the same mistake the
+  // migration exists to prevent.
+  return { config: merged as unknown as AppConfig }
+}
+
 export const useConfigStore = create<ConfigState>()(
   persist(
     (set) => ({
@@ -103,25 +144,8 @@ export const useConfigStore = create<ConfigState>()(
     {
       name: 'drats-config',
       version: CURRENT_VERSION,
-      // The persisted shape is the store state, so the migration has to hand back
-      // `{ config }` — returning the bare AppConfig would merge its fields next to
-      // `config` instead of into it. A stored config from before v4 has no block size and one
-      // from before v5 has no transmit-gate values; both are defaulted rather than left
-      // undefined, because the gate reads them on every send and the two ends of a field link
-      // have to agree on the block size.
-      migrate: (persisted) => {
-        const stored = (persisted as { config?: Partial<AppConfig> })?.config
-        const config: AppConfig = {
-          ...DEFAULT_CONFIG,
-          ...stored,
-          blockSizeBytes: stored?.blockSizeBytes ?? DEFAULT_FILE_BLOCK_SIZE,
-          pipelineBlocks: stored?.pipelineBlocks ?? DEFAULT_PIPELINE_BLOCKS,
-          forceDelaySeconds: stored?.forceDelaySeconds ?? DEFAULT_FORCE_DELAY_SECONDS,
-          warmupIdleSeconds: stored?.warmupIdleSeconds ?? DEFAULT_WARMUP_IDLE_SECONDS,
-          warmupLengthBytes: stored?.warmupLengthBytes ?? DEFAULT_WARMUP_LENGTH_BYTES,
-        }
-        return { ...(persisted as object), config }
-      },
+      // The persisted shape is the store state, so the migration has to hand back `{ config }`.
+      migrate: (persisted) => migrateConfig(persisted),
     },
   ),
 )

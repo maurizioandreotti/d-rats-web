@@ -6,8 +6,10 @@ import './App.css'
 
 function App() {
   useEffect(() => {
-    const cb = (direction: 'rx' | 'tx', data: Uint8Array) => {
-      useSnifferStore.getState().addPacket(direction, data)
+    const cb = (direction: 'rx' | 'tx', data: Uint8Array, portName: string) => {
+      // The store owns the per-port Sniff flag, so the panel's checkbox decides this at the moment the
+      // packet arrives rather than at the moment the listener was registered.
+      useSnifferStore.getState().addPacket(direction, data, portName)
     }
     RadioSerial.addSniffListener(cb)
     return () => {

@@ -105,23 +105,26 @@
 * **CRC**: bit-wise CCITT 0x1021 (`:1`), `computeCrc` inits 0, appends two zero bytes (`:18`), `verifyCrc` (`:24`).
 * **YEnc**: `OFFSET 64`, `ESC 0x3D '='` (`:1`), `DEFAULT_BANNED = [0x11,0x13,0x1a,0x00,0x84,0xe7,0xfd,0xfe,0xff,0xc0,0xdb]` (`:4`). Every banned byte or `=` becomes `[ESC, (byte+OFFSET)&0xff]` (`:8`); decode subtracts offset (`:20`).
 
-### 4.4 Transport — `transport.ts:5`
+### 4.4 Transport — `transport.ts:17`
 
 * Wraps a `RadioSerial`, listens via `addDataCallback`. Buffers in `this.buffer`.
-* `onSerialData :44` → `concat` + `parseFrames()` + (if no SOB pending) `matchGps()` + `matchRawText()`.
-* `parseFrames :67` loops SOB..EOB, slices inclusive, `decodeFrame().then(onFrame | onDecodeError)`. Remainder stays buffered for the next read.
-* `matchGps :96` tries NMEA pair + station, then `$$CRCxxxx, ...\r` regex; strips consumed text from buffer.
-* `matchRawText :122` requires `^([^\r\n]{5,})\r\n?` so a partial serial chunk isn't treated as a complete line.
-* `sendFrame :39` is `encodeFrame` → `serial.send()`.
+* `onSerialData :105` → `concat` + `parseFrames()` + (if no SOB pending) `matchGps()` +, when the port's `raw` flag is set, `matchRawText()` called until the buffer holds no complete line.
+* `parseFrames :135` loops SOB..EOB, slices inclusive, `decodeAttempt().then(onFrame | onDecodeError)`. Remainder stays buffered for the next read.
+* `matchGps :212` tries NMEA pair + station, then `$$CRCxxxx, ...\r` regex; strips consumed text from buffer.
+* `matchRawText :240` requires `^([^\r\n]{5,})\r\n?` so a partial serial chunk isn't treated as a complete line. It only runs when the port's `raw` flag is on (`setRawMode :88`, the reference's compat mode) — that flag is a per-port setting resolved live through `engine/port-flags.ts`, so ticking it in the Ports panel changes what the next chunk does without a reconnect. It is **off by default**, which is a behaviour change from the earlier build where text from a plain-text peer was always treated as chat.
+* `sendFrame :96` is `gate.transmit()` → `encodeFrame` → `serial.send()` (see the transmit gate).
 
 ### 4.5 TransportManager — `transport-manager.ts:13`
 
 * Owns `serialTransports: Map<name,{serial,transport}>` and `ratflectorTransports: Map<name,RatflectorConnection>`.
-* `connectSerial :114` — `requestPort()`, new `RadioSerial+Transport`, wire `onFrame→onFrame(name)`, `onGpsString→handleRawGps`, `onRawText→handleRawText`, `onDecodeError→eventLog`, connect at `config.serial.baudRate`, **warmup frame** `type 254, session 0, magic 0x22, s='!', d='!', data 16×0x01, uncompressed` (`:146`).
-* `connectRatflector :171` — delegates to `RatflectorConnection.connect(host,port,callsign,password,bridgeUrl)` and stores it.
-* `handleRawGps :22` — `parseIcomGps ?? parseRawNmeaGps` → `updateStation(lastHeard)` + `setStationPosition` + if `message` then synth chat frame (`forwardChatText`).
-* `handleRawText :67` — callsign regex, `updateStation`, synth chat frame `session 1`.
-* `sendFrame :233` — routes to named port or first connected; throws if none.
+* `registerSerialTransport :55` — the single place a port becomes known to the manager, and the place where its configured flags and gate values are applied, so a transport wired by any path gets what is configured *now* rather than what was captured at construction.
+* `applyPortFlags :37` — for each serial port: `serial.setPortName(name)` (the sniffer gate needs the row on every packet), `serial.setFlowControlMode(flags.flowControl)`, `transport.setRawMode(flags.raw)`. Run at connect and again on every config change (`hooks/useDratsEngine.ts:485`), which is what makes a checkbox in the Ports panel reach a port that is already running.
+* `applyTransmitGateOptions :25` — pushes `gateOptionsFromConfig()` to the serial transports; ratflector ports are skipped, a TCP bridge has no key-up.
+* `connectSerial :174` — `requestPort()`, new `RadioSerial+Transport`, wire `onFrame→onFrame(name)`, `onGpsString→handleRawGps`, `onRawText→handleRawText`, `onDecodeError→eventLog`, connect at `config.serial.baudRate`, **warmup frame** `type 254, session 0, magic 0x22, s='!', d='!', data 16×0x01, uncompressed` (`:222`).
+* `connectRatflector :234` — delegates to `RatflectorConnection.connect(host,port,callsign,password,bridgeUrl)` and stores it.
+* `handleRawGps :82` — `parseIcomGps ?? parseRawNmeaGps` → `updateStation(lastHeard)` + `setStationPosition` + if `message` then synth chat frame (`forwardChatText`).
+* `handleRawText :127` — callsign regex, `updateStation`, synth chat frame `session 1`.
+* `sendFrame :297` — routes to named port or first connected; throws if none.
 
 ### 4.6 SessionManager — `session-mgr.ts:47`
 
@@ -201,7 +204,7 @@ The most subtle layer.
 
 | Store | File | Persist key | Shape (excerpt) | Notes |
 |-------|------|-------------|-----------------|-------|
-| `useConfigStore` | `store/config-store.ts:14` | `drats-config` v3 `migrate=>DEFAULT` | `config: AppConfig{myCallsign, myName, signOn, signOff, pingInfo, units, showUtc, ports[{type, serial, ratflector}], mapCenter, mapZoom, myPosition, autoConnect, allowRemoteFileTransfers, remoteDeletePassword}`, `updateConfig`, `updatePort`, `addPort`, `removePort`, `resetConfig` | Single source for identity & ports |
+| `useConfigStore` | `store/config-store.ts:118` | `drats-config` v6 `migrate=>migrateConfig` (`:95`) | `config: AppConfig{myCallsign, myName, signOn, signOff, pingInfo, showUtc, ports[{type, name, sniff, raw, serial, ratflector}], mapCenter, mapZoom, mapLayer, myPosition, autoConnect, allowRemoteFileTransfers, remoteDeletePassword, remoteDeleteAllowList, fileTransferPath, blockSizeBytes, pipelineBlocks, forceDelaySeconds, warmupIdleSeconds, warmupLengthBytes}`, `updateConfig`, `updatePort`, `addPort`, `removePort`, `resetConfig` | Single source for identity & ports. `units` was dropped in v6 because nothing read it. Every field must have a consumer — `store/config-coverage.test.ts` fails on a field that only the panel writes |
 | `useStationStore` | `store/station-store.ts:6` | `drats-stations` | `stations: Record<callsign, Station{status,lastHeard,position,port}>`, `ownPosition`, CRUD | Updated on every valid frame (`useDratsEngine :51`) |
 | `useChatStore` | `store/chat-store.ts:5` | `drats-chat` | `messages: ChatMessage[]`, `addMessage`, `clearMessages` | Unbounded (no slice); directions incoming/outgoing |
 | `usePortStore` | `store/port-store.ts:5` | — (memory) | `statuses: Record<name,PortStatus>`, `messages`, `setStatus` | Ephemeral — not persisted |
@@ -209,7 +212,7 @@ The most subtle layer.
 | `useRpcStore` | `store/rpc-store.ts:10` | — | `listings: Record<station,StationListing{status,files,error}>`, `selectedStation/Port` | Persists selection across tab switches |
 | `useLocalFilesStore` | `store/local-files-store.ts:13` | — (IndexedDB owns handle) | `handle, folderName, permission, files:LocalFileEntry[]` | `init` rehydrates from IndexedDB |
 | `usePingStore` | `store/ping-store.ts:4` | — | `pings: PingInfo[]` slice last 50 | Chat pings + position req/resp |
-| `useSnifferStore` | `store/sniffer-store.ts:12` | — | `packets: SniffedPacket[]` MAX 5000, `paused`, `capturing` | `App.tsx:8` hooks `RadioSerial.onSniffCallbacks` |
+| `useSnifferStore` | `store/sniffer-store.ts:32` | — | `packets: SniffedPacket[]` MAX 5000 (+ `port` on each row), `paused`, `capturing` | `App.tsx:8` hooks `RadioSerial.onSniffCallbacks`; `addPacket` is gated by the port's `sniff` flag (`engine/port-flags.ts`) |
 | `useEventStore` | `store/event-store.ts:3` | — | `events: EventLogEntry[]` MAX 1000, `type 7 variants` | Central diagnostics log |
 | `useRatflectorStore` | `store/ratflector-store.ts:6` | — | `status, statusMessage, host, port, pings` | Mirrors ratflector port status |
 | `useAuthStore` | `store/auth-store.ts:11` | `d-rats-auth` (partialized) | `currentUser, isAuthenticated, isAuthRequired, trustLocal, users[]` | Default `admin/admin`, `guest/guest` |

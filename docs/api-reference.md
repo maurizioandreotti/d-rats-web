@@ -115,7 +115,7 @@ interface FileTransferItem {
 interface RemoteFileEntry { name: string; info: string } // info = formatted size + timestamp
 ```
 
-### `SerialConfig` / `RatflectorConfig` / `PortConfig` `src/types/index.ts:82`
+### `SerialConfig` / `RatflectorConfig` / `PortConfig` `src/types/index.ts:118` / `:134`
 ```ts
 interface SerialConfig { baudRate: number; dataBits: number; stopBits: number; parity: 'none'|'even'|'odd'; flowControl: 'xon/xoff'|'none' }
 interface RatflectorConfig { host: string; port: number; callsign: string; password: string; bridgeUrl?: string }
@@ -126,6 +126,8 @@ interface PortConfig {
 }
 ```
 
+`sniff`, `raw` and `flowControl` are read live by `engine/port-flags.ts:24` (the rows are in the Ports panel, `components/SerialConnect.tsx`, for serial ports only): `sniff` gates this port's packets in `sniffer-store.addPacket`, `raw` gates the text path in `engine/transport.ts` (the reference's compat mode, off by default), `flowControl` decides whether `0x11`/`0x13` in the incoming stream are control bytes or data. Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'` — the setting is an interpretation, not a driver mode.
+
 ### `PingInfo` `src/types/index.ts:111`
 ```ts
 interface PingInfo {
@@ -135,17 +137,23 @@ interface PingInfo {
 }
 ```
 
-### `AppConfig` `src/types/index.ts:119`
+### `AppConfig` `src/types/index.ts:171`
 ```ts
 interface AppConfig {
   myCallsign: string; myName: string; signOnMessage: string; signOffMessage: string
-  pingInfo: string; units: 'imperial'|'metric'; showUtc: boolean
-  ports: PortConfig[]; mapCenter: [number,number]; mapZoom: number
+  pingInfo: string; showUtc: boolean
+  ports: PortConfig[]; mapCenter: [number,number]; mapZoom: number; mapLayer?: MapLayerId
   myPosition?: GPSPosition; focusCenter?: [number,number]; autoConnect: boolean
   allowRemoteFileTransfers: boolean   // gates RPC pull-file (mirrors D-RATS prefs.allow_remote_files)
   remoteDeletePassword: string        // gates RPC delete-file (mirrors D-RATS remote_admin_passwd)
+  remoteDeleteAllowList: string       // mirrors D-RATS settings/delete_from, checked before the password
+  blockSizeBytes: number; pipelineBlocks: number
+  forceDelaySeconds: number; warmupIdleSeconds: number; warmupLengthBytes: number
+  fileTransferPath: string
 }
 ```
+
+The rule these fields live by: a field must be read by something other than the panel that writes it. `showUtc` and `myName` are read by `utils/format.ts` (`formatTime()`, `displayName()`), the block parameters reach the file engine through `blockParamsFromConfig()`, the pacing values reach the gate through `gateOptionsFromConfig()`, the per-port flags through `portFlags()`. `units` was dropped in persist v6 because nothing read it — the reference uses it only for GPS distances, which no panel here displays. `src/store/config-coverage.test.ts` fails if a field appears only in the type and in the store.
 
 ### File System Access augmentation `src/types/file-system-access.d.ts:7`
 Augments `Window.showDirectoryPicker` and `FileSystemHandle.queryPermission/requestPermission`. No runtime export.
@@ -304,23 +312,47 @@ function decodeSessionEnd(data: Uint8Array): number | null
 Accumulates serial bytes, extracts `[SOB]…[EOB]` frames, decodes them, and dispatches GPS/raw-text fallbacks.
 
 ```ts
-// src/engine/transport.ts:5
+// src/engine/transport.ts:17
 class Transport {
-  constructor(serial: RadioSerial)
+  constructor(serial: RadioSerial, gate?: TransmitGate)
+  setTransmitGateOptions(options: TransmitGateOptions): void
   setOnFrame(cb: (frame: DDT2Frame)=>void): void
-  setOnDecodeError(cb: (rawFrame: Uint8Array)=>void): void
+  setOnDecodeError(cb: (rawFrame: Uint8Array, failure: DecodeFailure)=>void): void
   setOnGpsString(cb: (text: string)=>void): void
   setOnRawText(cb: (text: string)=>void): void
+  setRawMode(enabled: boolean): void          // the reference's compat mode, per port
+  get rawModeEnabled(): boolean
   async sendFrame(frame: DDT2Frame, compress = true): Promise<void>
   get hasBufferedData(): boolean
   get bufferedLength(): number
   // private:
-  // onSerialData(data) — concat + parseFrames + GPS/raw-text match (skips if SOB buffered)
+  // onSerialData(data) — concat + parseFrames + GPS match + (if raw) drain complete text lines;
+  //                      returns before the text paths if an [SOB] is still buffered
   // parseFrames() — while loop, slice SOB..EOB inclusive, async decodeFrame
   // matchGps() — NMEA $$CRC GPS-A regexes
-  // matchRawText() — /^([^\r\n]{5,})\r\n?/
+  // matchRawText() — /^([^\r\n]{5,})\r\n?/, called until it returns nothing
 }
 ```
+
+The text path only looks at bytes text can contain (`isText()`), and it is gated by `rawMode`: with the flag off, printable bytes stay in the buffer as possible frame data in progress. Turning the flag on applies to the buffer as it is, and every complete line in it is delivered on that pass — a partial line still waits for its terminator, which is what stopped a chunk from being mistaken for a message.
+
+---
+
+### Port flags (`port-flags.ts`)
+
+The per-port settings are read here, so a change in the Ports panel reaches a port that is already connected.
+
+```ts
+// src/engine/port-flags.ts:24
+function portFlags(config: AppConfig, portName: string): PortFlags
+function currentPortFlags(portName: string): PortFlags   // resolved at the moment of use
+```
+
+* `sniff` → gates `sniffer-store.addPacket()` for the port (`src/store/sniffer-store.ts:42`);
+* `raw` → gates the text path in `Transport` (`src/engine/transport.ts:88`);
+* `flowControl` → decides whether `0x11`/`0x13` are control bytes or data (`applyFlowControl()`, `src/engine/serial.ts:12`).
+
+A packet that cannot be traced to a config row is captured, not dropped: `sniff` is true for an unknown port name, while `raw` is false — an unknown port is not assumed to be a text port. `TransportManager.applyPortFlags()` (`src/engine/transport-manager.ts:37`) is what pushes the resolved values to the live transports.
 
 ---
 
@@ -678,9 +710,9 @@ export { TransportManager } from './transport-manager'
 
 All stores use `zustand` `create`. Persisted stores use `zustand/middleware` `persist` with `localStorage`.
 
-### `useConfigStore` `src/store/config-store.ts:14`
+### `useConfigStore` `src/store/config-store.ts:118`
 
-Persisted as `drats-config`, version `3` (`CURRENT_VERSION`), `migrate: () => DEFAULT_CONFIG`.
+Persisted as `drats-config`, version `6` (`CURRENT_VERSION` `:18`), `migrate: migrateConfig` (`:95`). The migration is what makes a config stored by an older build match what the engine reads: `units` is dropped (it had no consumer), and the per-port flags, the flow-control mode and the engine defaults are filled in rather than left undefined, because the gates read them on every byte.
 
 ```ts
 interface ConfigState {
@@ -693,15 +725,18 @@ interface ConfigState {
 }
 const DEFAULT_CONFIG: AppConfig = {
   myCallsign:'', myName:'', signOnMessage:'', signOffMessage:'', pingInfo:'',
-  units:'imperial', showUtc:false,
+  showUtc:false,
   ports:[
     { enabled:true, type:'serial', settings:'9600', sniff:false, raw:false, name:'Radio',
       serial:{baudRate:9600,dataBits:8,stopBits:1,parity:'none',flowControl:'xon/xoff'} },
     { enabled:true, type:'ratflector', settings:'', sniff:false, raw:false, name:'RAT',
       ratflector:{host:'sewx.ratflector.com',port:9000,callsign:'',password:''} }
   ],
-  mapCenter:[41.9,12.5], mapZoom:8, myPosition:undefined, autoConnect:false,
-  allowRemoteFileTransfers:true, remoteDeletePassword:''
+  mapCenter:[41.9,12.5], mapZoom:8, mapLayer:'osm', myPosition:undefined, autoConnect:false,
+  allowRemoteFileTransfers:true, remoteDeletePassword:'', remoteDeleteAllowList:'',
+  fileTransferPath:'',
+  blockSizeBytes:512, pipelineBlocks:4,          // engine/file.ts defaults
+  forceDelaySeconds:-2, warmupIdleSeconds:0, warmupLengthBytes:16   // engine/transmit-gate.ts defaults
 }
 ```
 
@@ -791,14 +826,17 @@ interface PingState { pings: PingInfo[]; addPing(ping:PingInfo):void; clearPings
 // addPing keeps last 50
 ```
 
-### `useSnifferStore` `src/store/sniffer-store.ts:12`
+### `useSnifferStore` `src/store/sniffer-store.ts:32`
 
 ```ts
-interface SniffedPacket { id:number; timestamp:number; direction:'rx'|'tx'; data:Uint8Array }
+interface SniffedPacket { id:number; timestamp:number; direction:'rx'|'tx'; data:Uint8Array; port:string }
 const MAX_PACKETS = 5000
 interface SnifferState {
   packets: SniffedPacket[]; paused:boolean; capturing:boolean; capturedPackets: SniffedPacket[]
-  addPacket(dir:'rx'|'tx', data:Uint8Array): void // slices to 2048, respects paused, appends to capturedPackets if capturing
+  addPacket(dir:'rx'|'tx', data:Uint8Array, portName:string): void
+  // gates on currentPortFlags(portName).sniff (`engine/port-flags.ts`): a port with Sniff unticked
+  // does not reach the panel. Then slices to 2048, respects paused, appends to capturedPackets
+  // if capturing.
   clearPackets(): void
   togglePause(): void
   startCapture(): void  // capturing=true, capturedPackets=[]
@@ -881,8 +919,16 @@ Key behaviors `src/hooks/useDratsEngine.ts:37`:
 
 ### `format.ts` `src/utils/format.ts:1`
 ```ts
+function formatTime(timestamp:number, showUtc:boolean): string
+// The clock the operator picked in the Config panel. Used by EventLog, ChatPanel, PingPanel,
+// StationsList and SnifferPanel, so a field log is read on the same clock as the panels.
+
 function formatFileSize(bytes:number): string
 // <1024 → "N B", <1MiB → "N.N KB", else "N.N MB"
+
+function displayName(callsign:string, name:string): string
+// `config.myName` when it is set, otherwise the callsign — the label the reference shows next to
+// the station name in its own window.
 ```
 
 ---

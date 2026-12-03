@@ -132,6 +132,10 @@ export function ConfigPanel() {
             placeholder="Optional"
           />
         </div>
+        <p className="help-text">
+          Display label only: it appears next to your callsign on your own chat lines. It is not put on the
+          wire — the DDT2 header carries the 8-byte callsign and nothing else.
+        </p>
         <div className="form-row">
           <label htmlFor="signon">Sign-on Message</label>
           <input
@@ -152,6 +156,10 @@ export function ConfigPanel() {
             placeholder="e.g. D-RATS Web offline"
           />
         </div>
+        <p className="help-text">
+          Sent as a status message on the chat channel when a port is disconnected, before the port closes,
+          so the peer sees the exit rather than only the silence. Empty sends nothing.
+        </p>
         <div className="form-row">
           <label htmlFor="pinginfo">Ping Reply</label>
           <input
@@ -176,17 +184,6 @@ export function ConfigPanel() {
       <div className="panel-card">
         <h3>Appearance</h3>
         <div className="form-row">
-          <label htmlFor="units">Units</label>
-          <select
-            id="units"
-            value={config.units}
-            onChange={(e) => updateConfig({ units: e.target.value as 'imperial' | 'metric' })}
-          >
-            <option value="imperial">Imperial</option>
-            <option value="metric">Metric</option>
-          </select>
-        </div>
-        <div className="form-row">
           <label htmlFor="utc">Show Time in UTC</label>
           <input
             id="utc"
@@ -195,6 +192,11 @@ export function ConfigPanel() {
             onChange={(e) => updateConfig({ showUtc: e.target.checked })}
           />
         </div>
+        <p className="help-text">
+          Applies to every timestamp the app prints: Event Log, Chat, Pings, Stations, Sniffer. The stored
+          instant does not change, only the clock it is displayed with — so a log exported while this is
+          ticked is in UTC, and one exported unticked is in the local zone.
+        </p>
       </div>
 
       <div className="panel-card">

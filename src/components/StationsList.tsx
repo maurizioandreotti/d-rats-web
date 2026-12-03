@@ -9,6 +9,7 @@ import type { ChatEngine } from '../engine/chat'
 import type { SessionManager } from '../engine/session-mgr'
 import { SESSION_POSITION } from '../engine/ddt2'
 import { logEvent } from '../store/event-store'
+import { formatTime } from '../utils/format'
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -32,6 +33,7 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   const portStatuses = usePortStore((s) => s.statuses)
   const ports = useConfigStore((s) => s.config.ports)
   const myCallsign = useConfigStore((s) => s.config.myCallsign)
+  const showUtc = useConfigStore((s) => s.config.showUtc)
   const removeStation = useStationStore((s) => s.removeStation)
   const connectedPorts = ports.filter((p) => portStatuses[p.name] === 'connected')
   // Own callsign pinned at the top so it can't be confused with the rest of
@@ -247,7 +249,7 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
               title={s.position ? 'GPS position available' : ''}
             />
             <span className="station-call">{s.callsign}{s.callsign === myCallsign ? <span className="me-badge"> (me)</span> : null}{s.position ? <span className="gps-badge"> GPS</span> : null}</span>
-            <span className="station-time">{new Date(s.lastHeard).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+            <span className="station-time">{formatTime(s.lastHeard, showUtc)}</span>
           </div>
         ))
       )}

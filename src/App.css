@@ -1201,6 +1201,12 @@ ol li {
   flex-shrink: 0;
 }
 
+.sniff-port {
+  min-width: 46px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
 .sniff-dir {
   min-width: 14px;
   font-weight: 700;
@@ -1505,6 +1511,29 @@ ol li {
 }
 
 .port-serial-config select {
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text-h);
+  font-size: 12px;
+}
+
+.port-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.port-flags label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.port-flags select {
   padding: 3px 6px;
   border: 1px solid var(--border);
   border-radius: 0;

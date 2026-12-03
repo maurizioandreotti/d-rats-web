@@ -110,12 +110,17 @@ export interface RemoteFileEntry {
   info: string
 }
 
+// Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'` and this choice is
+// about how the app interprets 0x11/0x13 in the incoming stream, not about what the driver does —
+// see `applyFlowControl()` in engine/serial.ts.
+export type FlowControlMode = 'xon/xoff' | 'none'
+
 export interface SerialConfig {
   baudRate: number
   dataBits: number
   stopBits: number
   parity: 'none' | 'even' | 'odd'
-  flowControl: 'xon/xoff' | 'none'
+  flowControl: FlowControlMode
 }
 
 export interface RatflectorConfig {
@@ -130,6 +135,9 @@ export interface PortConfig {
   enabled: boolean
   type: 'serial' | 'ratflector'
   settings: string
+  // Consumed by engine/port-flags.ts: sniff gates this port's packets in the Sniffer panel, raw gates
+  // the text path in engine/transport.ts (the reference's compat mode). Both are read live, so a change
+  // reaches a port that is already connected.
   sniff: boolean
   raw: boolean
   name: string
@@ -162,11 +170,14 @@ export interface TileBounds {
 
 export interface AppConfig {
   myCallsign: string
+  // A display label, not a wire field: the reference shows it next to the callsign in its own window,
+  // so it has to appear somewhere here too — see `displayName()` in utils/format.ts.
   myName: string
   signOnMessage: string
   signOffMessage: string
   pingInfo: string
-  units: 'imperial' | 'metric'
+  // Which clock the panels print. The event log is what a field session is read from, so the clock on
+  // screen has to be the clock the operator asked for — see `formatTime()` in utils/format.ts.
   showUtc: boolean
   ports: PortConfig[]
   mapCenter: [number, number]

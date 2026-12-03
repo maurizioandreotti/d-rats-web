@@ -1,0 +1,191 @@
+import { describe, it, expect, beforeEach } from 'vitest'
+import { portFlags, currentPortFlags } from './port-flags'
+import { Transport } from './transport'
+import { applyFlowControl, XON, XOFF } from './serial'
+import { TransportManager } from './transport-manager'
+import { useConfigStore } from '../store/config-store'
+import type { AppConfig, FlowControlMode, PortConfig } from '../types'
+import type { RadioSerial } from './serial'
+
+// What each per-port flag has to decide. A flag that decides nothing is the failure this issue is
+// about: the panel looks like a setting, so an operator believes a change is in force.
+function serialPort(over: Partial<PortConfig> = {}): PortConfig {
+  const base: PortConfig = {
+    enabled: true,
+    type: 'serial',
+    settings: '9600',
+    sniff: false,
+    raw: false,
+    name: 'Radio',
+    serial: {
+      baudRate: 9600,
+      dataBits: 8,
+      stopBits: 1,
+      parity: 'none',
+      flowControl: 'xon/xoff',
+    },
+  }
+  return { ...base, ...over }
+}
+
+function configWith(ports: PortConfig[]): AppConfig {
+  return { ...useConfigStore.getState().config, ports }
+}
+
+// Raw bytes pushed exactly as a read loop would deliver them. The extra members are the ones
+// TransportManager uses to apply the port's flags.
+function makeFakeSerial(name: string) {
+  let handler: ((data: Uint8Array) => void) | null = null
+  let portName = name
+  let mode: FlowControlMode = 'xon/xoff'
+  const fake = {
+    addDataCallback: (cb: (data: Uint8Array) => void) => {
+      handler = cb
+    },
+    setPortName: (n: string) => {
+      portName = n
+    },
+    setFlowControlMode: (m: FlowControlMode) => {
+      mode = m
+    },
+    get name() {
+      return portName
+    },
+    get flowControlMode() {
+      return mode
+    },
+  } as unknown as RadioSerial
+
+  return {
+    fake,
+    push: (chunk: Uint8Array) => handler?.(chunk),
+  }
+}
+
+beforeEach(() => {
+  useConfigStore.getState().resetConfig()
+})
+
+describe('portFlags', () => {
+  it('reads the three flags from the config row for the port', () => {
+    const config = configWith([
+      serialPort({
+        sniff: true,
+        raw: true,
+        serial: { ...serialPort().serial!, flowControl: 'none' },
+      }),
+    ])
+    expect(portFlags(config, 'Radio')).toEqual({
+      sniff: true,
+      raw: true,
+      flowControl: 'none',
+    })
+  })
+
+  it('treats a packet it cannot attribute as "capture it", not as "drop it"', () => {
+    const config = configWith([serialPort({ name: 'Other', sniff: false })])
+    // A listener that receives '' has no config row to consult. Dropping data because of a missing
+    // name is worse than capturing something the operator did not ask for.
+    const flags = portFlags(config, '')
+    expect(flags.sniff).toBe(true)
+    // raw is the opposite case: an unknown port is not assumed to be a text port.
+    expect(flags.raw).toBe(false)
+  })
+
+  it('defaults a row without a serial block to XON/XOFF', () => {
+    const ratflector: PortConfig = {
+      enabled: true,
+      type: 'ratflector',
+      settings: '',
+      sniff: false,
+      raw: false,
+      name: 'RAT',
+      ratflector: { host: 'x', port: 9000, callsign: '', password: '' },
+    }
+    expect(portFlags(configWith([ratflector]), 'RAT').flowControl).toBe('xon/xoff')
+  })
+
+  it('resolves at the moment of use, so a change reaches a port that is already connected', () => {
+    const name = useConfigStore.getState().config.ports[0]!.name
+    expect(currentPortFlags(name).raw).toBe(false)
+
+    // This is what a field test does: tick the box while the port is running.
+    useConfigStore.getState().updatePort(0, { raw: true, sniff: true })
+    expect(currentPortFlags(name)).toMatchObject({ raw: true, sniff: true })
+  })
+})
+
+describe('applyFlowControl', () => {
+  const bytes = (...values: number[]) => new Uint8Array(values)
+
+  it('consumes 0x11/0x13 as control bytes when the port is configured for XON/XOFF', () => {
+    const gate = applyFlowControl(bytes(XOFF, 0x41, XON, 0x42), true, 'xon/xoff')
+    expect(Array.from(gate.data)).toEqual([0x41, 0x42])
+    expect(gate.xonState).toBe(true)
+  })
+
+  it('passes them through as data when the port is configured with no flow control', () => {
+    // The mode is the only thing that decides this: the same bytes, a different configured value.
+    const gate = applyFlowControl(bytes(XOFF, 0x41), true, 'none')
+    expect(Array.from(gate.data)).toEqual([XOFF, 0x41])
+    expect(gate.xonState).toBe(true)
+  })
+
+  it('keeps the XOFF state across chunks', () => {
+    const first = applyFlowControl(bytes(XOFF), true, 'xon/xoff')
+    expect(first.xonState).toBe(false)
+    const second = applyFlowControl(bytes(0x41), first.xonState, 'xon/xoff')
+    expect(first.data.length).toBe(0)
+    expect(Array.from(second.data)).toEqual([0x41])
+  })
+})
+
+describe('flags reach a port that is already connected', () => {
+  it('a config change decides the text path on the next chunk, without a reconnect', () => {
+    const name = useConfigStore.getState().config.ports[0]!.name
+    const mgr = new TransportManager()
+    const { fake, push } = makeFakeSerial(name)
+    const transport = new Transport(fake)
+    // The same registration the connect path uses, so this is the production wiring.
+    mgr.registerSerialTransport(name, fake, transport)
+
+    const seen: string[] = []
+    transport.setOnRawText((text) => seen.push(text))
+
+    // Off by default: a peer that sends plain text is not chat, the bytes stay in the buffer as
+    // possible frame data in progress.
+    push(new TextEncoder().encode('IQ2LC4>API510,DSTAR*:prova\r'))
+    expect(seen).toEqual([])
+
+    useConfigStore.getState().updatePort(0, { raw: true })
+    mgr.applyPortFlags()
+
+    push(new TextEncoder().encode('IQ2LC4>API510,DSTAR*:second\r'))
+    // The flag decides how the buffer is read from the moment it is in force, and every complete line
+    // in it is delivered on that pass — so the line that was waiting is delivered as well. Nothing is
+    // held back until the next chunk arrives, which is what an operator ticking the box expects.
+    expect(seen).toEqual(['IQ2LC4>API510,DSTAR*:prova', 'IQ2LC4>API510,DSTAR*:second'])
+  })
+
+  it('a config change decides the flow-control interpretation on the next chunk', () => {
+    const name = useConfigStore.getState().config.ports[0]!.name
+    const mgr = new TransportManager()
+    const { fake } = makeFakeSerial(name)
+    const transport = new Transport(fake)
+    mgr.registerSerialTransport(name, fake, transport)
+
+    const modeOf = () => (fake as unknown as { flowControlMode: FlowControlMode }).flowControlMode
+    expect(modeOf()).toBe('xon/xoff')
+
+    useConfigStore.getState().updatePort(0, {
+      serial: { ...serialPort().serial!, flowControl: 'none' },
+    })
+    mgr.applyPortFlags()
+    expect(modeOf()).toBe('none')
+
+    // The read loop uses the mode the port is configured with, so the same byte is now data: an
+    // XOFF from a peer that does not use flow control reaches the transport instead of being eaten.
+    const gate = applyFlowControl(new Uint8Array([XOFF]), true, modeOf())
+    expect(Array.from(gate.data)).toEqual([XOFF])
+  })
+})

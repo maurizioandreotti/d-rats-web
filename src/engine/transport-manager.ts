@@ -5,7 +5,8 @@ import { parseIcomGps, parseRawNmeaGps } from './gps'
 import { SESSION_CHAT } from './ddt2'
 import { describeDecodeFailure } from './decode-failure'
 import type { DecodeFailure } from './decode-failure'
-import { clampForceDelay, clampWarmupIdleSeconds, clampWarmupLength, warmupFrame, type TransmitGateOptions } from './transmit-gate'
+import { gateOptionsFromConfig, warmupFrame, type TransmitGateOptions } from './transmit-gate'
+import { currentPortFlags } from './port-flags'
 import type { DDT2Frame, PortConfig } from '../types'
 import { usePortStore } from '../store/port-store'
 import { useStationStore } from '../store/station-store'
@@ -28,13 +29,37 @@ export class TransportManager {
     }
   }
 
-  private transmitGateOptions(): TransmitGateOptions {
-    const config = useConfigStore.getState().config
-    return {
-      forceDelaySeconds: clampForceDelay(config.forceDelaySeconds),
-      warmupIdleSeconds: clampWarmupIdleSeconds(config.warmupIdleSeconds),
-      warmupLengthBytes: clampWarmupLength(config.warmupLengthBytes),
+  // Applied at connect and again whenever the config panel changes, so the per-port checkboxes reach a
+  // port that is already running without a reconnect: sniff decides whether this port's bytes are
+  // captured by the Sniffer panel, raw decides whether bytes that are not a decodable frame are text.
+  // Both flags are read at the moment of use, not captured at connect, which is what makes the hot
+  // update work.
+  applyPortFlags(): void {
+    for (const [name, { serial, transport }] of this.serialTransports) {
+      this.applyFlagsFor(name, serial, transport)
     }
+  }
+
+  private applyFlagsFor(name: string, serial: RadioSerial, transport: Transport): void {
+    const flags = currentPortFlags(name)
+    // The sniffer gate needs the port name on every packet, so the serial object has to know which
+    // config row it belongs to.
+    serial.setPortName(name)
+    serial.setFlowControlMode(flags.flowControl)
+    transport.setRawMode(flags.raw)
+  }
+
+  // The single place where a port becomes known to the manager. The configured values for that port
+  // are applied here, so a transport wired by any path gets the flags and the gate as they are
+  // configured now, not as they were when the object was constructed.
+  registerSerialTransport(name: string, serial: RadioSerial, transport: Transport): void {
+    this.serialTransports.set(name, { serial, transport })
+    this.applyFlagsFor(name, serial, transport)
+    transport.setTransmitGateOptions(this.transmitGateOptions())
+  }
+
+  private transmitGateOptions(): TransmitGateOptions {
+    return gateOptionsFromConfig(useConfigStore.getState().config)
   }
 
   private serialTransports = new Map<string, { serial: RadioSerial; transport: Transport }>()
@@ -164,7 +189,9 @@ export class TransportManager {
       // heads lost on every attempt) — so this is the part of the reference a field test can act
       // on rather than only compare against. A ratflector port is not gated: a TCP bridge has no
       // key-up, and this method only runs for serial ports.
-      transport.setTransmitGateOptions(this.transmitGateOptions())
+      // The flags and the gate are applied through the same path a test uses when it wires a fake
+      // port: the values in effect are the configured ones, read at this moment.
+      this.registerSerialTransport(name, serial, transport)
 
       transport.setOnFrame((frame) => this.onFrame?.(frame, name))
       transport.setOnGpsString((text) => this.handleRawGps(text, name))
@@ -179,11 +206,15 @@ export class TransportManager {
       })
 
       const baudRate = config.serial?.baudRate ?? 9600
+      const flags = currentPortFlags(name)
       await serial.connect(port, {
         baudRate,
         dataBits: config.serial?.dataBits ?? 8,
         stopBits: config.serial?.stopBits ?? 1,
         parity: config.serial?.parity ?? 'none',
+        // Web Serial has no xonxoff, so `open()` always gets 'none'; this is the mode the read loop
+        // uses to decide whether 0x11/0x13 in what arrives are control bytes or data.
+        flowControl: flags.flowControl,
       })
 
       // Warm-up at connect, which is also the first frame after an idle gap, so it goes through

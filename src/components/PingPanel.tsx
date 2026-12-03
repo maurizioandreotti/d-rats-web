@@ -1,8 +1,11 @@
 import { usePingStore } from '../store/ping-store'
+import { useConfigStore } from '../store/config-store'
+import { formatTime } from '../utils/format'
 
 export function PingPanel() {
   const pings = usePingStore((s) => s.pings)
   const clearPings = usePingStore((s) => s.clearPings)
+  const showUtc = useConfigStore((s) => s.config.showUtc)
 
   return (
     <div>
@@ -28,7 +31,7 @@ export function PingPanel() {
               <span className="ping-arrow">{'\u2192'}</span>
               <span className="ping-to">{p.to}</span>
               <span className="ping-time">
-                {new Date(p.timestamp).toLocaleTimeString()}
+                {formatTime(p.timestamp, showUtc)}
               </span>
             </div>
             <div className="ping-data">{p.data}</div>

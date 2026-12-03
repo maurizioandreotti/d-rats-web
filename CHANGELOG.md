@@ -6,6 +6,15 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 
 ### Added
 * Documentation overhaul: `docs/architecture.md`, `docs/protocols.md`, `docs/api-reference.md`, `docs/development.md`, `docs/deployment.md`, `docs/testing.md`, `CONTRIBUTING.md`, `SECURITY.md`.
+* Config panel: every field now reaches the engine or is removed (#19). `src/store/config-coverage.test.ts` fails if an `AppConfig` field is read only by the panel that writes it.
+* Per-port rows in the Ports panel (`components/SerialConnect.tsx`, serial ports only): `Sniff`, `Raw text`, `Flow control`, read live through `engine/port-flags.ts` so a change reaches a port that is already connected without a reconnect.
+* `utils/format.ts`: `formatTime(ts, showUtc)` used by EventLog, ChatPanel, PingPanel, StationsList and SnifferPanel; `displayName(callsign, myName)`.
+
+### Changed
+* `units` removed from `AppConfig`: nothing read it, and the reference uses it only for GPS distances, which no panel here displays. Persist version `6` drops it from a stored config and fills in the per-port flags and the engine defaults.
+* `raw` is off by default and gates only the text path in `Transport` (the reference's compat mode). A complete line is delivered as soon as the flag is in force; a partial line still waits for its terminator.
+* `flowControl` decides whether `0x11`/`0x13` in the incoming stream are control bytes or data (`applyFlowControl()` in `engine/serial.ts`). Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'` — the setting is an interpretation, not a driver mode.
+* `signOffMessage` is sent as a status on disconnect, before the port closes.
 
 ## [0.1.2] — 2026-05-11
 * PWA: `vite-plugin-pwa` `autoUpdate`, workbox cache for `**/*.{js,css,html,svg,png,ico,json}` and OSM tiles `CacheFirst` 30 d (`vite.config.ts:8`).

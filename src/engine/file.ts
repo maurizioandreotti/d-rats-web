@@ -1,4 +1,4 @@
-import type { DDT2Frame } from '../types'
+import type { AppConfig, DDT2Frame } from '../types'
 import { SessionManager } from './session-mgr'
 import { SESSION_TYPE_FILEXFER } from './control'
 import { deflate, inflate, ENCODED_HEADER, ENCODED_TRAILER, HEADER_SIZE } from './ddt2'
@@ -36,6 +36,19 @@ export function clampBlocksize(value: number): number {
 export function clampPipelineBlocks(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_PIPELINE_BLOCKS
   return Math.min(PIPELINE_BLOCKS_MAX, Math.max(PIPELINE_BLOCKS_MIN, Math.round(value)))
+}
+
+// Config → engine, in one place. The panel clamps through the same functions used here, so the
+// block size the operator reads on screen is the block size that goes on the wire; the two ends of
+// a field link have to agree on it because a block carries no size field.
+export function blockParamsFromConfig(config: AppConfig): {
+  blockSizeBytes: number
+  pipelineBlocks: number
+} {
+  return {
+    blockSizeBytes: clampBlocksize(config.blockSizeBytes),
+    pipelineBlocks: clampPipelineBlocks(config.pipelineBlocks),
+  }
 }
 
 // The reference's own window cap (stateful.py: `hardlimit = (1 << 12) / block_size`), floor 2.

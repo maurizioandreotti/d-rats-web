@@ -3,6 +3,7 @@ import { useChatStore } from '../store/chat-store'
 import { usePortStore } from '../store/port-store'
 import { useConfigStore } from '../store/config-store'
 import { useStationStore } from '../store/station-store'
+import { formatTime, displayName } from '../utils/format'
 import type { ChatEngine } from '../engine/chat'
 
 interface ChatPanelProps {
@@ -91,11 +92,13 @@ export function ChatPanel({ chatRef }: ChatPanelProps) {
         {messages.map((msg) => (
           <div key={msg.id} className={`chat-message ${msg.direction}`}>
             <div className="chat-header">
-              <span className="chat-callsign">{msg.from}</span>
+              <span className="chat-callsign">
+                {displayName(msg.from, msg.direction === 'outgoing' ? config.myName : '')}
+              </span>
               <span className="chat-dest">{'\u2192'} {msg.to}</span>
               {msg.port && <span className="chat-port">[{msg.port}]</span>}
               <span className="chat-time">
-                {new Date(msg.timestamp).toLocaleTimeString()}
+                {formatTime(msg.timestamp, config.showUtc)}
               </span>
             </div>
             <div className="chat-text">{msg.text}</div>

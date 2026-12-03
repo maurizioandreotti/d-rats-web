@@ -2,7 +2,7 @@ import { useCallback, useRef, useEffect } from 'react'
 import type { PortConfig } from '../types'
 import { SessionManager } from '../engine/session-mgr'
 import { ChatEngine } from '../engine/chat'
-import { FileTransferEngine } from '../engine/file'
+import { FileTransferEngine, blockParamsFromConfig } from '../engine/file'
 import { RPCEngine, formatFileListInfo, JOB_FILE_LIST } from '../engine/rpc'
 import { isValidCallsign } from '../engine/callsign'
 import { parseGps } from '../engine/gps'
@@ -171,10 +171,7 @@ export function useDratsEngine() {
     // Block size and pipeline come from config, clamped to the reference's ranges. A peer's
     // block size is not negotiated on the wire, so this is the number both ends have to share
     // for a block to mean the same thing on both sides.
-    fileTransfer.setBlockParams({
-      blockSizeBytes: config.blockSizeBytes,
-      pipelineBlocks: config.pipelineBlocks,
-    })
+    fileTransfer.setBlockParams(blockParamsFromConfig(config))
     // A stalled download leaves its compressed prefix as `<name>.part` in the picked folder, and
     // the next offer for the same name is answered `RESUME:<size>` instead of "OK" — the only way
     // a file can finish on a link that carries ~120 bytes per attempt. Without a picked folder
@@ -443,7 +440,22 @@ export function useDratsEngine() {
 
   const disconnectPort = useCallback(async (name: string) => {
     const mgr = transportMgrRef.current
-    await mgr?.disconnect(name)
+    if (!mgr) return
+
+    // The sign-off has to go out while the port is still open. It was a field the panel offered and
+    // nothing ever sent, so the value on screen promised a message the app never produced.
+    const appConfig = useConfigStore.getState().config
+    if (appConfig.signOffMessage) {
+      try {
+        await chatRef.current?.sendStatus(appConfig.signOffMessage)
+      } catch (err) {
+        // A sign-off that cannot be written is not a reason to leave the port open: the operator
+        // asked for the port to close, so the error is reported and the close continues.
+        console.error(`[Sign-off] ${name}:`, err)
+      }
+    }
+
+    await mgr.disconnect(name)
   }, [])
 
   useEffect(() => {
@@ -461,11 +473,17 @@ export function useDratsEngine() {
     // The engine sends with whatever it was constructed with, so a change in the config panel
     // has to reach it: a block size the two ends disagree on is the fault a field test cannot
     // see from the wire, because a block carries no size field.
-    fileRef.current?.setBlockParams({
-      blockSizeBytes: config.blockSizeBytes,
-      pipelineBlocks: config.pipelineBlocks,
-    })
+    fileRef.current?.setBlockParams(blockParamsFromConfig(config))
   }, [config.blockSizeBytes, config.pipelineBlocks])
+
+  useEffect(() => {
+    // Same for the per-port flags: sniff decides which port's bytes the Sniffer panel can show, raw
+    // decides which port reports text, flow control decides which port treats 0x11/0x13 as control
+    // bytes. Applying them here is what makes a change in the panel work on a port that is already
+    // connected — and the panel now says which ports are captured, so an empty Sniffer list can be
+    // read as "this port is off" rather than as "nothing arrived".
+    transportMgrRef.current?.applyPortFlags()
+  }, [config.ports])
 
   useEffect(() => {
     // Same for the transmit gate: the wait before a burst and the idle warm-up decide whether the

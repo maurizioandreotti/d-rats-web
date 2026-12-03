@@ -24,6 +24,7 @@ export class Transport {
   private onRawText: ((text: string) => void) | null = null
   private onDecodeError:
     ((rawFrame: Uint8Array, failure: DecodeFailure) => void) | null = null
+  private rawMode = false
 
   constructor(serial: RadioSerial, gate?: TransmitGate) {
     this.serial = serial
@@ -76,6 +77,22 @@ export class Transport {
     this.onRawText = cb
   }
 
+  // The reference's compat mode: a span that is not a decodable DDT2 frame is text, so a peer that
+  // sends plain text (a terminal, a TNC, anything that does not frame) shows up in chat. Without this
+  // flag the same bytes are what they look like to a DDT2 parser: a span that cannot be read.
+  //
+  // Only the text path is gated. The GPS path is not, because telemetry is parsed whatever the port is
+  // configured as. The reference's other compat behaviour — flushing a quiet buffer as text after
+  // compat_delay (5 s) — is deliberately not ported: here a partial line stays in the buffer until its
+  // terminator arrives, which is what stopped a chunk from being mistaken for a message.
+  setRawMode(enabled: boolean): void {
+    this.rawMode = enabled
+  }
+
+  get rawModeEnabled(): boolean {
+    return this.rawMode
+  }
+
   async sendFrame(frame: DDT2Frame, compress = true): Promise<void> {
     await this.gate.transmit(frame, compress)
   }
@@ -102,8 +119,18 @@ export class Transport {
       this.onGpsString?.(gpsText)
     }
 
-    const rawText = this.matchRawText()
-    if (rawText) {
+    if (!this.rawMode) {
+      // With the text path off, printable bytes stay in the buffer. The reference hex-logs them as a
+      // broken block; we cannot, because a run of printable bytes with no '[EOB]' is not a span and
+      // there is nothing to report about it — it may still be the beginning of a line.
+      return
+    }
+
+    // Drain every complete line the buffer holds, not only the first. One read can deliver several
+    // lines, and when the flag is turned on the bytes that were already waiting become text: there is
+    // no way to tell a stale partial line from a live one, so the honest reading is that the flag
+    // decides how the buffer is interpreted from now on, and a line that is complete gets delivered.
+    for (let rawText = this.matchRawText(); rawText; rawText = this.matchRawText()) {
       this.onRawText?.(rawText)
     }
   }

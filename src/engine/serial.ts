@@ -1,11 +1,39 @@
+import type { FlowControlMode } from '../types'
+
 export const XON = 0x11
 export const XOFF = 0x13
+
+// The flow-control choice in the Config panel has to decide what happens to 0x11/0x13 in the
+// incoming stream. Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'`
+// and the interpretation is ours: with the mode set to 'none' those bytes are data and must reach
+// the transport, with 'xon/xoff' they are control bytes and are consumed here.
+//
+// It is a separate function so a test can prove the configured value is what decides it.
+export function applyFlowControl(
+  data: Uint8Array,
+  xonState: boolean,
+  mode: FlowControlMode,
+): { data: Uint8Array; xonState: boolean } {
+  if (mode === 'none') return { data, xonState }
+
+  const filtered: number[] = []
+  let xon = xonState
+  for (const byte of data) {
+    if (byte === XOFF) xon = false
+    else if (byte === XON) xon = true
+    else filtered.push(byte)
+  }
+  return { data: new Uint8Array(filtered), xonState: xon }
+}
 
 export interface RadioSerialConfig {
   baudRate: number
   dataBits: number
   stopBits: number
   parity: 'none' | 'even' | 'odd'
+  // The panel's choice for this port. It is not passed to `open()` (Web Serial has no xonxoff), it
+  // decides how the read loop interprets 0x11/0x13.
+  flowControl: FlowControlMode
 }
 
 interface SerialPortRequestOptions {
@@ -53,14 +81,16 @@ export function getSerialApi(): NavigatorSerial | undefined {
   return nav.serial
 }
 
-export class RadioSerial {
-  static onSniffCallbacks: Array<(direction: 'rx' | 'tx', data: Uint8Array) => void> = []
+export type SniffListener = (direction: 'rx' | 'tx', data: Uint8Array, portName: string) => void
 
-  static addSniffListener(cb: (direction: 'rx' | 'tx', data: Uint8Array) => void): void {
+export class RadioSerial {
+  static onSniffCallbacks: Array<SniffListener> = []
+
+  static addSniffListener(cb: SniffListener): void {
     RadioSerial.onSniffCallbacks.push(cb)
   }
 
-  static removeSniffListener(cb: (direction: 'rx' | 'tx', data: Uint8Array) => void): void {
+  static removeSniffListener(cb: SniffListener): void {
     RadioSerial.onSniffCallbacks = RadioSerial.onSniffCallbacks.filter(c => c !== cb)
   }
 
@@ -88,6 +118,29 @@ export class RadioSerial {
   private readLoopActive = false
   private closed = false
   private disconnectNotified = false
+  private portName = ''
+  private flowMode: FlowControlMode = 'xon/xoff'
+
+  // The sniffer gate is per port, so the listener has to know which port a packet came from.
+  // The name is set by TransportManager at connect; a listener that receives '' is a packet it cannot
+  // attribute, and the gate treats an unknown port as "capture it" rather than dropping it.
+  setPortName(name: string): void {
+    this.portName = name
+  }
+
+  get name(): string {
+    return this.portName
+  }
+
+  // Set at connect and again whenever the config changes, so the panel choice reaches a port that is
+  // already connected without a reconnect.
+  setFlowControlMode(mode: FlowControlMode): void {
+    this.flowMode = mode
+  }
+
+  get flowControlMode(): FlowControlMode {
+    return this.flowMode
+  }
 
   setOnData(cb: (data: Uint8Array) => void): void {
     // Replace all (keeps existing behavior for callers that use setOnData)
@@ -115,6 +168,8 @@ export class RadioSerial {
   async connect(port: SerialPort, config: RadioSerialConfig): Promise<void> {
     this.closed = false
     this.disconnectNotified = false
+    this.flowMode = config.flowControl
+    this.xonState = true
 
     if (port.readable || port.writable) {
       try {
@@ -223,7 +278,7 @@ export class RadioSerial {
       const end = Math.min(pos + chunk, data.length)
       const slice = data.subarray(pos, end)
 
-      for (const cb of RadioSerial.onSniffCallbacks) cb('tx', slice)
+      for (const cb of RadioSerial.onSniffCallbacks) cb('tx', slice, this.portName)
 
       try {
         await this.writer.write(slice as Uint8Array<ArrayBuffer>)
@@ -288,30 +343,21 @@ export class RadioSerial {
 
           console.log('[RadioSerial] Read', value.length, 'bytes:', Array.from(value.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join(' '))
 
-          const filtered: number[] = []
-          for (const byte of value) {
-            if (byte === XOFF) {
-              this.xonState = false
-            } else if (byte === XON) {
-              this.xonState = true
-            } else {
-              filtered.push(byte)
-            }
-          }
+          const gate = applyFlowControl(value, this.xonState, this.flowMode)
+          this.xonState = gate.xonState
 
           for (const cb of RadioSerial.onSniffCallbacks) {
             try {
-              cb('rx', value)
+              cb('rx', value, this.portName)
             } catch (err) {
               console.error('[RadioSerial] Sniff callback threw, continuing read loop:', err)
             }
           }
 
-          if (filtered.length > 0) {
-            const filteredArr = new Uint8Array(filtered)
+          if (gate.data.length > 0) {
             for (const cb of this.onDataCallbacks) {
               try {
-                cb(filteredArr)
+                cb(gate.data)
               } catch (err) {
                 console.error('[RadioSerial] Data callback threw, continuing read loop:', err)
               }

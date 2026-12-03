@@ -1,9 +1,14 @@
 import { useEventStore } from '../store/event-store'
 import { useFileStore } from '../store/file-store'
+import { useConfigStore } from '../store/config-store'
+import { formatTime } from '../utils/format'
 
 export function EventLog() {
   const events = useEventStore((s) => s.events)
   const transfers = useFileStore((s) => s.transfers)
+  // The clock the log is read on. When this is set to UTC the times on screen have to be UTC too,
+  // otherwise a log line and the panel disagree about when something happened.
+  const showUtc = useConfigStore((s) => s.config.showUtc)
 
   const all: Array<{ time: number; text: string; type: string }> = [...events]
 
@@ -38,7 +43,7 @@ export function EventLog() {
   return (
     <div>
       <div className="event-log-header">
-        <h2>Event Log</h2>
+        <h2>Event Log{showUtc ? ' (UTC)' : ''}</h2>
         <div className="event-log-actions">
           <button className="btn-sm" onClick={handleExport}>Export</button>
           <button className="btn-sm btn-danger" onClick={() => { if (window.confirm('Clear all events?')) handleClear() }}>Clear</button>
@@ -54,7 +59,7 @@ export function EventLog() {
       <div className="event-list">
         {all.slice(0, 200).map((evt, i) => (
           <div key={`${evt.time}-${i}`} className={`event-item ${evt.type}`}>
-            <span className="event-time">{new Date(evt.time).toLocaleTimeString()}</span>
+            <span className="event-time">{formatTime(evt.time, showUtc)}</span>
             <span className="event-text">{evt.text}</span>
           </div>
         ))}

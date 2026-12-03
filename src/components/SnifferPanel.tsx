@@ -1,5 +1,7 @@
 import { useRef, useEffect, useMemo } from 'react'
 import { useSnifferStore, type SniffedPacket } from '../store/sniffer-store'
+import { useConfigStore } from '../store/config-store'
+import { formatTime } from '../utils/format'
 
 const SOB_MARKER = new Uint8Array([0xDD, 0xDD, 0xDD, 0xDD])
 const EOB_MARKER = new Uint8Array([0xEE, 0xEE, 0xEE, 0xEE])
@@ -36,10 +38,11 @@ function formatAscii(data: Uint8Array): string {
 }
 
 function PacketRow({ packet }: { packet: SniffedPacket }) {
+  const showUtc = useConfigStore((s) => s.config.showUtc)
   const hex = formatHex(packet.data)
   const ascii = formatAscii(packet.data)
   const type = detectType(packet.data)
-  const time = new Date(packet.timestamp).toLocaleTimeString('it-IT', { hour12: false }) +
+  const time = formatTime(packet.timestamp, showUtc) +
     '.' + String(packet.timestamp % 1000).padStart(3, '0')
 
   const marker = packet.direction === 'rx' ? '←' : '→'
@@ -48,6 +51,7 @@ function PacketRow({ packet }: { packet: SniffedPacket }) {
   return (
     <div className={`sniff-row ${cls} sniff-${type}`}>
       <span className="sniff-time">{time}</span>
+      <span className="sniff-port">{packet.port || '—'}</span>
       <span className="sniff-dir">{marker}</span>
       <span className="sniff-len">{packet.data.length}B</span>
       <span className={`sniff-type`}>{type}</span>
@@ -73,8 +77,10 @@ export function SnifferPanel() {
   const startCapture = useSnifferStore((s) => s.startCapture)
   const stopCapture = useSnifferStore((s) => s.stopCapture)
   const saveCapture = useSnifferStore((s) => s.saveCapture)
+  const ports = useConfigStore((s) => s.config.ports)
   const listRef = useRef<HTMLDivElement>(null)
   const autoScroll = useRef(true)
+  const sniffPorts = useMemo(() => ports.filter((p) => p.sniff).map((p) => p.name), [ports])
 
   useEffect(() => {
     if (autoScroll.current && listRef.current) {
@@ -130,6 +136,7 @@ export function SnifferPanel() {
 
       <div className="sniff-column-headers">
         <span className="sniff-time">Time</span>
+        <span className="sniff-port">Port</span>
         <span className="sniff-dir">D</span>
         <span className="sniff-len">Len</span>
         <span className="sniff-type">Type</span>
@@ -148,9 +155,17 @@ export function SnifferPanel() {
         ))}
       </div>
 
+      <p className="help-text">
+        Only the ports with Sniff checked in the Config panel are captured: {sniffPorts.length > 0 ? sniffPorts.join(', ') : 'none'}
+        — so an empty list here is not the same as a port with no traffic.
+      </p>
+
       <div className="sniff-list" ref={listRef} onScroll={handleScroll}>
         {packets.length === 0 && (
-          <div className="empty-state">Waiting for data... Connect the radio and send/receive.</div>
+          <div className="empty-state">
+            Waiting for data... Connect the radio and send/receive. A port whose Sniff box is unchecked
+            is never captured, even when it is carrying traffic.
+          </div>
         )}
         {packets.map((p) => (
           <PacketRow key={p.id} packet={p} />

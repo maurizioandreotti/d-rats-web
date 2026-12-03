@@ -28,6 +28,9 @@ describe("Transport raw text extraction", () => {
   it("waits for a line terminator instead of dispatching a partial chunk", () => {
     const { fake, push } = makeFakeSerial();
     const transport = new Transport(fake);
+    // Raw text is off by default (the reference's compat mode is a per-port setting), so these
+    // tests turn it on to test the text path itself.
+    transport.setRawMode(true);
     const rawTexts: string[] = [];
     transport.setOnRawText((text) => rawTexts.push(text));
 
@@ -44,6 +47,9 @@ describe("Transport raw text extraction", () => {
   it("dispatches a complete line delivered in one chunk", () => {
     const { fake, push } = makeFakeSerial();
     const transport = new Transport(fake);
+    // Raw text is off by default (the reference's compat mode is a per-port setting), so these
+    // tests turn it on to test the text path itself.
+    transport.setRawMode(true);
     const rawTexts: string[] = [];
     transport.setOnRawText((text) => rawTexts.push(text));
 
@@ -54,6 +60,9 @@ describe("Transport raw text extraction", () => {
   it("does not mistake a still-assembling binary frame for text, even with an embedded CR", () => {
     const { fake, pushBytes } = makeFakeSerial();
     const transport = new Transport(fake);
+    // Raw text is off by default (the reference's compat mode is a per-port setting), so these
+    // tests turn it on to test the text path itself.
+    transport.setRawMode(true);
     const rawTexts: string[] = [];
     const gpsStrings: string[] = [];
     transport.setOnRawText((text) => rawTexts.push(text));
@@ -89,6 +98,9 @@ describe("Transport raw text extraction", () => {
   it("keeps binary junk that lost its [SOB] out of the text paths", async () => {
     const { fake, pushBytes } = makeFakeSerial();
     const transport = new Transport(fake);
+    // Raw text is off by default (the reference's compat mode is a per-port setting), so these
+    // tests turn it on to test the text path itself.
+    transport.setRawMode(true);
     const rawTexts: string[] = [];
     const frames: DDT2Frame[] = [];
     transport.setOnRawText((text) => rawTexts.push(text));
@@ -129,6 +141,9 @@ describe("Transport raw text extraction", () => {
   it("reports and drops a span whose [SOB] never arrived, so the text paths keep working", async () => {
     const { fake, pushBytes } = makeFakeSerial();
     const transport = new Transport(fake);
+    // Raw text is off by default (the reference's compat mode is a per-port setting), so these
+    // tests turn it on to test the text path itself.
+    transport.setRawMode(true);
     const failures: DecodeFailure[] = [];
     const rawTexts: string[] = [];
     const gpsStrings: string[] = [];
@@ -170,6 +185,9 @@ describe("Transport raw text extraction", () => {
   it("reports that an undecodable span is the same content as an earlier one", async () => {
     const { fake, pushBytes } = makeFakeSerial();
     const transport = new Transport(fake);
+    // Raw text is off by default (the reference's compat mode is a per-port setting), so these
+    // tests turn it on to test the text path itself.
+    transport.setRawMode(true);
     const failures: DecodeFailure[] = [];
     transport.setOnDecodeError((_frame, failure) => failures.push(failure));
 

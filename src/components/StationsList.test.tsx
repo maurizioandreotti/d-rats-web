@@ -119,4 +119,21 @@ describe('StationsList toolbar', () => {
     await waitFor(() => expect(sendPing).toHaveBeenCalledTimes(2))
     expect(sendPing.mock.calls.map((c) => c[2])).toEqual(['Radio', 'RAT'])
   })
+
+  it('pins own callsign at the top, marked as (me)', () => {
+    const config = useConfigStore.getState().config
+    useConfigStore.setState({ config: { ...config, myCallsign: 'IZ2LXI' } })
+    // The other station is the most recently heard one, yet own stays on top
+    useStationStore.getState().updateStation('IW2HJT', { lastHeard: 1000 })
+    useStationStore.getState().updateStation('IZ2LXI', { lastHeard: 500 })
+    const { container } = render(<StationsList chatRef={chatRef} sessionMgrRef={sessionMgrRef} />)
+
+    const items = Array.from(container.querySelectorAll('.station-item'))
+    expect(items).toHaveLength(2)
+    expect(items[0]!.classList.contains('own')).toBe(true)
+    expect(items[0]!.textContent).toContain('IZ2LXI')
+    expect(items[0]!.textContent).toContain('(me)')
+    expect(items[1]!.textContent).toContain('IW2HJT')
+    expect(items[1]!.classList.contains('own')).toBe(false)
+  })
 })

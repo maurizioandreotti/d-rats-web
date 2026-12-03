@@ -229,6 +229,21 @@
   vertical-align: super;
 }
 
+.station-item.own {
+  background: var(--accent-bg);
+}
+
+.station-item.own .station-call {
+  color: var(--accent);
+}
+
+.me-badge {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-left: 4px;
+}
+
 .btn-ping-all {
   margin: 4px 8px;
   padding: 4px 10px;

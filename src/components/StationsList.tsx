@@ -26,8 +26,16 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
   const addPing = usePingStore((s) => s.addPing)
   const portStatuses = usePortStore((s) => s.statuses)
   const ports = useConfigStore((s) => s.config.ports)
+  const myCallsign = useConfigStore((s) => s.config.myCallsign)
   const removeStation = useStationStore((s) => s.removeStation)
-  const stationList = Object.values(stations).sort((a, b) => b.lastHeard - a.lastHeard)
+  // Own callsign pinned at the top so it can't be confused with the rest of
+  // the heard stations (#16)
+  const stationList = Object.values(stations).sort((a, b) => {
+    const aOwn = a.callsign === myCallsign ? 0 : 1
+    const bOwn = b.callsign === myCallsign ? 0 : 1
+    if (aOwn !== bOwn) return aOwn - bOwn
+    return b.lastHeard - a.lastHeard
+  })
   const [pingingAll, setPingingAll] = useState(false)
   const [requestingPos, setRequestingPos] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<ContextMenu | null>(null)
@@ -185,12 +193,12 @@ export function StationsList({ chatRef, sessionMgrRef, onShowOnMap }: StationsLi
         <p className="empty-state">No stations heard</p>
       ) : (
         stationList.map((s) => (
-          <div key={s.callsign} className="station-item" onContextMenu={(e) => handleContextMenu(e, s.callsign)}>
+          <div key={s.callsign} className={`station-item ${s.callsign === myCallsign ? 'own' : ''}`} onContextMenu={(e) => handleContextMenu(e, s.callsign)}>
             <span
               className={`status-dot ${s.position ? 'gps' : s.status === StationStatus.Online ? 'online' : s.status === StationStatus.Unattended ? 'warning' : 'offline'}`}
               title={s.position ? 'GPS position available' : ''}
             />
-            <span className="station-call">{s.callsign}{s.position ? <span className="gps-badge"> GPS</span> : null}</span>
+            <span className="station-call">{s.callsign}{s.callsign === myCallsign ? <span className="me-badge"> (me)</span> : null}{s.position ? <span className="gps-badge"> GPS</span> : null}</span>
             <span className="station-time">{new Date(s.lastHeard).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
           </div>
         ))

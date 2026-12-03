@@ -1,13 +1,36 @@
-import { useEffect, useRef, useCallback } from 'react'
+import { useEffect, useRef, useCallback, useState } from 'react'
 import { MapContainer, TileLayer, Marker, Popup, useMap, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { useStationStore } from '../store/station-store'
 import { useConfigStore } from '../store/config-store'
 import { StationStatus } from '../types'
-import type { MapLayerId } from '../types'
+import type { MapLayerId, TileBounds } from '../types'
 import { toMaidenhead } from '../engine/gps'
-import { MAP_LAYERS, resolveLayer } from '../engine/tiles'
+import { MAP_LAYERS, resolveLayer, tileCount, TILE_CACHE_NAME, type MapLayer } from '../engine/tiles'
+import {
+  cacheTiles,
+  estimateCacheBytes,
+  formatBytes,
+  TILE_CACHE_MAX_TILES,
+  type CacheRunResult,
+} from '../engine/tile-cache'
+import { logEvent } from '../store/event-store'
+
+// A tile layer can only be served offline for tiles it has already seen, so the
+// panel fills the same cache the service worker reads from (#3). The Cache API is
+// what the run writes into, and it is not available in every context, so the UI
+// says so instead of running a loop that would fail.
+const cacheAvailable = typeof caches !== 'undefined'
+
+function tileBoundsOf(bounds: L.LatLngBounds): TileBounds {
+  return {
+    south: bounds.getSouth(),
+    west: bounds.getWest(),
+    north: bounds.getNorth(),
+    east: bounds.getEast(),
+  }
+}
 
 // Blue for own position, matching the map legend.
 const ownIcon = (callsign: string) => new L.DivIcon({
@@ -91,6 +114,116 @@ function LocateButton() {
   return null
 }
 
+// Gives the panel the map instance, so the cache run can read the bounds it is
+// showing. MapPanel itself is outside the Leaflet context and cannot call useMap.
+function MapBridge({ onMap }: { onMap: (map: L.Map) => void }) {
+  const map = useMap()
+  useEffect(() => {
+    onMap(map)
+  }, [map, onMap])
+  return null
+}
+
+function TileCachePanel({
+  map,
+  layer,
+  running,
+  result,
+  cachedCount,
+  onRun,
+  onStop,
+  onClear,
+}: {
+  map: L.Map | null
+  layer: MapLayer
+  running: boolean
+  result: CacheRunResult | null
+  cachedCount: number | null
+  onRun: (minZoom: number, maxZoom: number) => void
+  onStop: () => void
+  onClear: () => void
+}) {
+  const [minZoom, setMinZoom] = useState(map ? map.getZoom() : 12)
+  const [maxZoom, setMaxZoom] = useState(map ? Math.min(layer.maxZoom, map.getZoom() + 2) : 14)
+
+  const clamp = (z: number) => Math.max(0, Math.min(layer.maxZoom, z))
+
+  if (!cacheAvailable) {
+    return (
+      <div className="map-toolbar">
+        <span className="map-cache-status">
+          The Cache API is not available in this browser context, so tiles cannot be stored for
+          offline use — the map shows only what it fetched while online.
+        </span>
+      </div>
+    )
+  }
+
+  const bounds = map ? tileBoundsOf(map.getBounds()) : null
+  const total = bounds ? tileCount(bounds, clamp(minZoom), clamp(maxZoom), layer.maxZoom) : 0
+  const planned = result?.planned ?? Math.min(total, TILE_CACHE_MAX_TILES)
+
+  let status: string
+  if (running) {
+    status = `Processing ${result?.done ?? 0} of ${planned} tile(s)`
+  } else if (result) {
+    status =
+      `Cached ${result.stored} new, ${result.alreadyCached} already in cache, ${result.failed} failed` +
+      (result.stopped ? ' (stopped)' : '') +
+      (result.truncated ? ` (plan capped at ${TILE_CACHE_MAX_TILES})` : '')
+  } else {
+    status = `${planned} tile(s) for this view (~${formatBytes(estimateCacheBytes(layer, planned))})`
+  }
+
+  return (
+    <div className="map-toolbar">
+      <label htmlFor="cache-min-zoom">Cache zooms</label>
+      <input
+        id="cache-min-zoom"
+        type="number"
+        min={0}
+        max={layer.maxZoom}
+        value={minZoom}
+        onChange={(e) => setMinZoom(Number(e.target.value))}
+      />
+      <span>to</span>
+      <input
+        id="cache-max-zoom"
+        type="number"
+        min={0}
+        max={layer.maxZoom}
+        value={maxZoom}
+        onChange={(e) => setMaxZoom(Number(e.target.value))}
+      />
+      <button
+        className="btn"
+        onClick={() => onRun(clamp(minZoom), clamp(maxZoom))}
+        disabled={running || !map}
+        title="Downloads the tiles for the area currently on screen and stores them for offline use"
+      >
+        {running ? 'Caching...' : 'Cache current view'}
+      </button>
+      {running ? (
+        <button className="btn" onClick={onStop}>
+          Stop
+        </button>
+      ) : null}
+      <button
+        className="btn"
+        onClick={onClear}
+        disabled={running || cachedCount === 0}
+        title={`Removes every stored tile from the "${TILE_CACHE_NAME}" cache`}
+      >
+        Clear cache
+      </button>
+      <span className="map-cache-status">
+        {status}
+        {cachedCount !== null ? ` · ${cachedCount} tile(s) in cache` : ''}
+      </span>
+    </div>
+  )
+}
+
 const STATUS_LABEL: Record<number, string> = {
   [StationStatus.Unknown]: 'Unknown',
   [StationStatus.Online]: 'Online',
@@ -113,6 +246,58 @@ export function MapPanel() {
     updateConfig({ myPosition: { lat: pos.lat, lon: pos.lng, timestamp: Date.now() } })
   }, [updateConfig])
 
+  const [map, setMap] = useState<L.Map | null>(null)
+  const [runResult, setRunResult] = useState<CacheRunResult | null>(null)
+  const [running, setRunning] = useState(false)
+  const [cachedCount, setCachedCount] = useState<number | null>(null)
+  const stopRef = useRef(false)
+
+  const readCacheCount = useCallback(async () => {
+    if (!cacheAvailable) return
+    const cache = await caches.open(TILE_CACHE_NAME)
+    setCachedCount((await cache.keys()).length)
+  }, [])
+
+  useEffect(() => {
+    void readCacheCount()
+  }, [readCacheCount])
+
+  const handleCacheRun = useCallback(async (minZoom: number, maxZoom: number) => {
+    if (!cacheAvailable || running || !map) return
+    const bounds = tileBoundsOf(map.getBounds())
+    stopRef.current = false
+    setRunning(true)
+    setRunResult(null)
+
+    // cacheTiles writes into TILE_CACHE_NAME, which is the cache the service
+    // worker's CacheFirst route reads from, so these tiles are the ones an
+    // offline map can show.
+    const result = await cacheTiles(layer, bounds, minZoom, maxZoom, {
+      shouldStop: () => stopRef.current,
+      // A capped run can be 10000 tiles; reporting every one would re-render the
+      // panel once per tile.
+      onProgress: (done, r) => {
+        if (done % 25 === 0 || done === r.planned) setRunResult({ ...r })
+      },
+    })
+
+    setRunResult(result)
+    setRunning(false)
+    await readCacheCount()
+    const line =
+      `Tile cache: ${result.stored} stored, ${result.alreadyCached} already cached, ` +
+      `${result.failed} failed${result.stopped ? ' (stopped)' : ''}`
+    logEvent(line, result.failed > 0 ? 'error' : 'info')
+  }, [map, layer, running, readCacheCount])
+
+  const handleCacheClear = useCallback(async () => {
+    if (!cacheAvailable) return
+    await caches.delete(TILE_CACHE_NAME)
+    setCachedCount(0)
+    setRunResult(null)
+    logEvent('Tile cache cleared', 'info')
+  }, [])
+
   return (
     <div>
       <h2>Map</h2>
@@ -128,6 +313,18 @@ export function MapPanel() {
           ))}
         </select>
       </div>
+      <TileCachePanel
+        map={map}
+        layer={layer}
+        running={running}
+        result={runResult}
+        cachedCount={cachedCount}
+        onRun={handleCacheRun}
+        onStop={() => {
+          stopRef.current = true
+        }}
+        onClear={handleCacheClear}
+      />
       <div className="map-container">
         <MapContainer
           center={myPosition ? [myPosition.lat, myPosition.lon] : config.mapCenter}
@@ -145,6 +342,7 @@ export function MapPanel() {
           />
           <MapController />
           <LocateButton />
+          <MapBridge onMap={setMap} />
 
           {myPosition && (
             <Marker
@@ -193,6 +391,7 @@ export function MapPanel() {
       <p className="note">
         Drag marker to adjust position, or use the 📍 button for GPS location.
         Set coordinates in the Config tab.
+        Tiles stored with "Cache current view" are what the map can show offline.
       </p>
     </div>
   )

@@ -8,15 +8,7 @@ import type { DDT2Frame } from '../types'
 import type { ChatEngine } from '../engine/chat'
 import type { SessionManager } from '../engine/session-mgr'
 import { SESSION_POSITION } from '../engine/ddt2'
-import { useEventStore } from '../store/event-store'
-import type { EventLogEntry } from '../store/event-store'
-
-// A request that does nothing has to be visible somewhere: the Pings panel records
-// what was asked for, so an operator cannot tell an app-side no-op from a radio that
-// never keyed up. Anything that stops a send is written to the Events panel too (#8).
-function logEvent(text: string, type: EventLogEntry['type'] = 'error') {
-  useEventStore.getState().addEvent({ time: Date.now(), text, type })
-}
+import { logEvent } from '../store/event-store'
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)

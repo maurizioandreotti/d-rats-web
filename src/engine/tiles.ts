@@ -1,4 +1,4 @@
-import type { MapLayerId } from '../types'
+import type { MapLayerId, TileBounds } from '../types'
 
 // Layers that work without an API key, because the PWA has to run on a test
 // machine with no account and no internet configuration. OpenCycleMap was the
@@ -19,6 +19,11 @@ export interface MapLayer {
    * error tile or blanks.
    */
   maxZoom: number
+  /**
+   * Rough average tile size, only used for the "this area costs about X MB"
+   * estimate before building an offline cache. Not a promise.
+   */
+  avgTileBytes: number
 }
 
 export const MAP_LAYERS: MapLayer[] = [
@@ -28,6 +33,7 @@ export const MAP_LAYERS: MapLayer[] = [
     url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     maxZoom: 19,
+    avgTileBytes: 12000,
   },
   {
     id: 'opentopomap',
@@ -36,6 +42,7 @@ export const MAP_LAYERS: MapLayer[] = [
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA)',
     maxZoom: 18,
+    avgTileBytes: 16000,
   },
   {
     id: 'esri',
@@ -44,10 +51,31 @@ export const MAP_LAYERS: MapLayer[] = [
     attribution:
       '&copy; <a href="https://www.esri.com/en-us/arcgis/products/arcgis-online-services/basmaps">Esri</a> — World Imagery',
     maxZoom: 19,
+    avgTileBytes: 22000,
   },
 ]
 
 export const DEFAULT_MAP_LAYER: MapLayerId = 'osm'
+
+// Hosts the picker can reach, in the same order as MAP_LAYERS. The workbox route
+// uses this so every layer's tiles land in one cache.
+export const TILE_HOSTS = [
+  'tile.openstreetmap.org',
+  'tile.opentopomap.org',
+  'server.arcgisonline.com',
+]
+
+// All three send Access-Control-Allow-Origin, so tile requests are made in CORS
+// mode: an opaque cross-origin response cannot be written to the Cache API, which
+// is what the offline cache is made of. Verified by probe on 2026-12-03 for OSM
+// and ESRI; OpenTopoMap could not be reached from this network (TCP 443 timed out).
+export const TILE_FETCH_INIT = { mode: 'cors' } as const
+
+// The cache name is shared by the workbox runtime route (vite.config.ts) and the
+// panel that fills it on purpose (#3), so a tile the map fetched normally and a
+// tile cached for an offline area are the same entry — which is what makes an
+// offline repeat of a visited area cheap.
+export const TILE_CACHE_NAME = 'map-tiles'
 
 export function resolveLayer(id?: MapLayerId): MapLayer {
   return MAP_LAYERS.find((l) => l.id === id) ?? MAP_LAYERS.find((l) => l.id === DEFAULT_MAP_LAYER)!
@@ -63,13 +91,6 @@ export function tileUrl(layer: MapLayer, z: number, x: number, y: number): strin
 export interface TileCoord {
   x: number
   y: number
-}
-
-export interface TileBounds {
-  south: number
-  west: number
-  north: number
-  east: number
 }
 
 // The tile range covering a bounds at one zoom. North-west gives the minimum

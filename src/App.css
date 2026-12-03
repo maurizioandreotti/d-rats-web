@@ -635,7 +635,8 @@
   color: var(--text);
 }
 
-.map-toolbar select {
+.map-toolbar select,
+.map-toolbar input {
   padding: 4px 6px;
   border: 1px solid var(--border);
   border-radius: 0;
@@ -643,6 +644,21 @@
   color: var(--text-h);
   font-size: 12px;
   font-family: var(--sans);
+}
+
+.map-toolbar input[type='number'] {
+  width: 56px;
+}
+
+.map-toolbar .btn {
+  font-size: 11px;
+  padding: 4px 8px;
+}
+
+.map-cache-status {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .inline-map-picker {
@@ -1040,6 +1056,10 @@
 
 .event-item.error {
   border-left-color: var(--error);
+}
+
+.event-item.info {
+  border-left-color: var(--accent);
 }
 
 .event-item:last-child {

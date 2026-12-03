@@ -151,6 +151,14 @@ export interface PingInfo {
 // templates, attributions and per-layer max zoom is in engine/tiles.ts.
 export type MapLayerId = 'osm' | 'opentopomap' | 'esri'
 
+// Area the offline tile cache fills (#3), as the bounds Leaflet reports.
+export interface TileBounds {
+  south: number
+  west: number
+  north: number
+  east: number
+}
+
 export interface AppConfig {
   myCallsign: string
   myName: string

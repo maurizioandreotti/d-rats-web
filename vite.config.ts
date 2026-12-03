@@ -2,6 +2,13 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
+// Must match src/engine/tiles.ts. It is repeated here instead of imported because
+// tsconfig.node.json uses nodenext resolution, which needs an explicit extension for
+// a relative import in a config file; src/engine/tile-cache.test.ts asserts the cache
+// name stays 'map-tiles' so the two cannot drift silently.
+const TILE_CACHE_NAME = 'map-tiles'
+const TILE_HOSTS = ['tile.openstreetmap.org', 'tile.opentopomap.org', 'server.arcgisonline.com']
+
 export default defineConfig({
   base: '/d-rats-web/',
   plugins: [
@@ -47,11 +54,20 @@ export default defineConfig({
             },
           },
           {
-            urlPattern: /^https:\/\/tile\.openstreetmap\.org\/.*/i,
+            // Every layer the picker offers, not only OSM: the Map panel writes the
+            // offline area into the same cache with cache.put, so the route and the
+            // panel have to agree on the cache name or a tile cached on purpose is
+            // not the tile an offline page can read back.
+            urlPattern: ({ url }) => TILE_HOSTS.includes(url.hostname),
             handler: 'CacheFirst',
+            method: 'GET',
             options: {
-              cacheName: 'map-tiles',
-              expiration: { maxEntries: 500, maxAgeSeconds: 30 * 24 * 60 * 60 },
+              cacheName: TILE_CACHE_NAME,
+              // A pre-cached area is far larger than what a session happens to
+              // browse, so the LRU limit has to cover an area at useful zooms.
+              // TILE_CACHE_MAX_TILES in the panel caps one area at 10000 tiles;
+              // 12000 gives that room plus the tiles an operator walks through.
+              expiration: { maxEntries: 12000, maxAgeSeconds: 30 * 24 * 60 * 60 },
             },
           },
         ],

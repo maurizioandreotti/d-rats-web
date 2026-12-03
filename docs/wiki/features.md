@@ -23,7 +23,7 @@ What's implemented in D-RATS Web today, organized by tab.
 - Heard-stations list, populated automatically from the source callsign of any successfully decoded frame (chat, GPS, ping, file transfer, RPC — anything)
 - GPS position tracking from NMEA and APRS/GPS-A sentences
 - Right-click a station for: Ping, Request Position, Show on Map (if it has a position), Lookup on QRZ, Remove from list
-- "Ping All" and "Request All Pos" broadcast `CQCQCQ` on every connected port
+- "Ping All" and "Request All Pos" broadcast `CQCQCQ` on every connected port. The toolbar shows how many ports are connected, and a request that sent nothing — no connected port, engine not connected, a write failure on one port — is written to the Event Log rather than only to the console.
 
 ## Pings & Position Requests
 
@@ -38,6 +38,9 @@ Position requests use a fixed, ad-hoc session slot (not negotiated over the cont
 - Leaflet map showing your own position (draggable marker) and every heard station with a known position
 - 📍 button to use the browser's geolocation API for your own position
 - Remembers the last pan/zoom position across visits to the tab
+- **Map layer** picker with three keyless layers: OpenStreetMap, OpenTopoMap, ESRI World Imagery. OpenCycleMap is not offered because Thunderforest needs an API key, and a test machine has none. The choice is saved in config, and each layer has the max zoom its host actually serves.
+- **Offline tile cache**: set a zoom range and press *Cache current view* to store the tiles for the area currently on screen, then the map can show that area without a connection. Stored tiles go into the same cache as the service worker's tile route, so a tile the map happened to browse and a tile cached on purpose are one entry. Already-cached tiles are not re-fetched, failures are counted rather than thrown, a long run can be stopped, one area is capped at 10000 tiles, and the panel shows the estimated size before downloading anything. Tile requests are made in CORS mode, because an opaque cross-origin response cannot be written to the Cache API. Needs a secure context (the deployed HTTPS page) and the service worker installed.
+- **GPX track**: a `.gpx` file is parsed (tracks, segments, waypoints) and drawn on the map, which centers on the bounds of everything the file contains. A point with a missing or unparseable coordinate is skipped — an empty `lat` attribute would otherwise read as 0, a real coordinate at the equator. The track is held only for the session and **Clear track** removes it.
 
 ## File Transfer
 
@@ -79,7 +82,7 @@ Real-time hex/ASCII view of raw RX/TX bytes on a connected port, for debugging w
 
 ## Event Log
 
-Unified, timestamped log across every subsystem: decoded frames (both directions, with session/type/seq), chat, RPC calls, file transfer state changes, GPS parses, pings, and decode failures (CRC/yEnc/zlib mismatches, dropped frames for an unknown session) that would otherwise be invisible. Exportable to a text file.
+Unified, timestamped log across every subsystem: decoded frames (both directions, with session/type/seq), chat, RPC calls, file transfer state changes, GPS parses, pings, and decode failures (CRC/yEnc/zlib mismatches, dropped frames for an unknown session) that would otherwise be invisible. Also records a click that sent nothing — no connected port, engine not connected, a per-port write failure — which is the difference between an app-side no-op and a radio that never keyed up, plus cache runs. Exportable to a text file.
 
 ## Known limitations
 

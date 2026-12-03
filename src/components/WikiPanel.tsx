@@ -16,7 +16,7 @@ import devDeployment from '../../docs/deployment.md?raw'
 import devTesting from '../../docs/testing.md?raw'
 
 const PAGES: Record<string, { title: string; content: string }> = {
-  index: { title: 'Wiki Home', content: wikiIndex },
+  index: { title: 'Help Home', content: wikiIndex },
   features: { title: 'Features', content: wikiFeatures },
   'radio-setup': { title: 'Radio Setup', content: wikiRadioSetup },
   technical: { title: 'Technical Aspects', content: wikiTechnical },

@@ -31,7 +31,7 @@ const TABS: TabDef[] = [
   { id: 'events', label: 'Events' },
   { id: 'sniffer', label: 'Sniffer' },
   { id: 'config', label: 'Config' },
-  { id: 'wiki', label: 'Wiki' },
+  { id: 'wiki', label: 'Help/Docs' },
   { id: 'info', label: 'Info' },
 ]
 

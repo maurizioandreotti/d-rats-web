@@ -305,8 +305,13 @@ export class SessionManager {
       }
     }
 
-    this.onOutgoing?.(frame, resolvedPort)
+    // The event line is printed after the bytes have been handed to the driver, not when the frame was
+    // queued. With write-side pacing the two can be seconds apart, and a field log that prints the line
+    // at queue time reads as "we sent it" while the link was still carrying the previous block — which
+    // is exactly the confusion the ~0.5 KB upload failure produced. The reference records its transmit
+    // timestamps at the real write for the same reason.
     await this.outgoingCallback(frame, resolvedPort)
+    this.onOutgoing?.(frame, resolvedPort)
   }
 
   // Negotiates a new stateful session with `destStation` over the control

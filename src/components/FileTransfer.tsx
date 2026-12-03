@@ -11,6 +11,7 @@ import type { RPCEngine } from '../engine/rpc'
 import { formatFileSize as formatSize } from '../utils/format'
 import { clampBlocksize, clampPipelineBlocks, windowBlocksFor } from '../engine/file'
 import { clampForceDelay, clampWarmupIdleSeconds, clampWarmupLength } from '../engine/transmit-gate'
+import { txPacingFromConfig } from '../engine/tx-pacing'
 import { SharedFiles } from './SharedFiles'
 import { RemoteBrowser } from './RemoteBrowser'
 
@@ -49,6 +50,16 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   const warmupLength = clampWarmupLength(config.warmupLengthBytes)
   const delayText = forceDelay < 0 ? `0.5–${Math.abs(forceDelay)} s` : forceDelay > 0 ? `${forceDelay} s` : 'no wait'
   const warmupText = warmupIdle > 0 ? `after ${warmupIdle} s idle` : 'at connect only'
+
+  // The write pacing is per port, so this line names the port it describes (the same selector the two
+  // panes use). Shown as the clamped values plus the drain time, because the wait the loop sleeps is
+  // what decides whether a block is fully on the air before the next one is written.
+  const pacingPort = config.ports.find((p) => p.name === port && p.type === 'serial')
+    ?? config.ports.find((p) => p.type === 'serial')
+  const pacing = pacingPort?.serial ? txPacingFromConfig(pacingPort.serial) : null
+  const framingText = pacingPort?.serial
+    ? `${pacingPort.serial.baudRate} ${pacingPort.serial.dataBits}${pacingPort.serial.parity === 'none' ? 'N' : pacingPort.serial.parity[0]}${pacingPort.serial.stopBits}`
+    : ''
 
   // Shared between the Local pane (Upload target) and the Remote pane
   // (Connect/Download/Delete target) — one station selector drives both,
@@ -135,9 +146,9 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
           )}
         </div>
 
-        {/* The failure lines quote the block size we are sending with, so the active values have
-            to be visible here. These are the clamped config values the engine is set from, so the
-            numbers on screen are the numbers on the wire. */}
+        {/* Values the write loop and the file engine are actually using, taken from the same
+            clamped config the engine is set from. A block that cannot complete on the link is the
+            failure this panel is for, so the numbers on screen have to be the numbers on the wire. */}
         <p className="help-text">
           Active block size {blockSizeBytes} bytes, window {windowBlocks} blocks. The peer must be
           set to the same block size — it is not negotiated on the air.
@@ -147,6 +158,15 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
           Both are what the reference does about the beginning of a transmission, and the field
           capture shows the head of every block is the part that never arrives.
         </p>
+        {pacing && (
+          <p className="help-text">
+            Write pacing for {pacingPort!.name}: {pacing.chunkBytes} bytes per write, then {pacing.totalMs} ms
+            ({pacing.totalMs - pacing.pauseMs} ms for the link to carry that at {framingText}, plus the{' '}
+            {pacing.pauseMs} ms pause). This is the part that decides whether a whole block is on the air
+            before the next one is written. Serial ports only — a ratflector port has no framing to
+            compute a drain time from, so for it only the configured pause applies.
+          </p>
+        )}
 
         {transfers.length === 0 && (
           <p className="empty-state">No file transfers yet.</p>

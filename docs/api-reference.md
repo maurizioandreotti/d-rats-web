@@ -117,7 +117,11 @@ interface RemoteFileEntry { name: string; info: string } // info = formatted siz
 
 ### `SerialConfig` / `RatflectorConfig` / `PortConfig` `src/types/index.ts:118` / `:134`
 ```ts
-interface SerialConfig { baudRate: number; dataBits: number; stopBits: number; parity: 'none'|'even'|'odd'; flowControl: 'xon/xoff'|'none' }
+interface SerialConfig {
+  baudRate: number; dataBits: number; stopBits: number; parity: 'none'|'even'|'odd'
+  flowControl: 'xon/xoff'|'none'
+  chunkBytes: number; chunkPauseMs: number; ixany: boolean
+}
 interface RatflectorConfig { host: string; port: number; callsign: string; password: string; bridgeUrl?: string }
 interface PortConfig {
   enabled: boolean; type: 'serial'|'ratflector'; settings: string
@@ -126,7 +130,7 @@ interface PortConfig {
 }
 ```
 
-`sniff`, `raw` and `flowControl` are read live by `engine/port-flags.ts:24` (the rows are in the Ports panel, `components/SerialConnect.tsx`, for serial ports only): `sniff` gates this port's packets in `sniffer-store.addPacket`, `raw` gates the text path in `engine/transport.ts` (the reference's compat mode, off by default), `flowControl` decides whether `0x11`/`0x13` in the incoming stream are control bytes or data. Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'` — the setting is an interpretation, not a driver mode.
+`sniff`, `raw`, `flowControl`, `ixany` and the pacing pair are read live by `engine/port-flags.ts:30` (the rows are in the Ports panel, `components/SerialConnect.tsx`, for serial ports only): `sniff` gates this port's packets in `sniffer-store.addPacket`, `raw` gates the text path in `engine/transport.ts` (the reference's compat mode, off by default), `flowControl` decides whether `0x11`/`0x13` in the incoming stream are control bytes or data, `ixany` decides whether any character after an XOFF releases that state. Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'` — these settings are interpretations, not driver modes. `chunkBytes`/`chunkPauseMs` are what the write loop uses between pieces (see `engine/tx-pacing.ts`).
 
 ### `PingInfo` `src/types/index.ts:111`
 ```ts
@@ -153,7 +157,7 @@ interface AppConfig {
 }
 ```
 
-The rule these fields live by: a field must be read by something other than the panel that writes it. `showUtc` and `myName` are read by `utils/format.ts` (`formatTime()`, `displayName()`), the block parameters reach the file engine through `blockParamsFromConfig()`, the pacing values reach the gate through `gateOptionsFromConfig()`, the per-port flags through `portFlags()`. `units` was dropped in persist v6 because nothing read it — the reference uses it only for GPS distances, which no panel here displays. `src/store/config-coverage.test.ts` fails if a field appears only in the type and in the store.
+The rule these fields live by: a field must be read by something other than the panel that writes it. `showUtc` and `myName` are read by `utils/format.ts` (`formatTime()`, `displayName()`), the block parameters reach the file engine through `blockParamsFromConfig()`, the transmit-gate values through `gateOptionsFromConfig()`, the write pacing through `txPacingFromConfig()`, the per-port flags through `portFlags()`. `units` was dropped in persist v6 because nothing read it — the reference uses it only for GPS distances, which no panel here displays. `src/store/config-coverage.test.ts` fails if a field appears only in the type and in the store, and since #18 it checks the nested `SerialConfig`/`RatflectorConfig` interfaces too (`nestedInterfaceFields()`), not only the top-level `AppConfig`.
 
 ### File System Access augmentation `src/types/file-system-access.d.ts:7`
 Augments `Window.showDirectoryPicker` and `FileSystemHandle.queryPermission/requestPermission`. No runtime export.
@@ -164,14 +168,14 @@ Augments `Window.showDirectoryPicker` and `FileSystemHandle.queryPermission/requ
 
 ### RadioSerial (`serial.ts`)
 
-Wraps the **Web Serial API** with XON/XOFF filtering, queued writes, and DTR/RTS assertion for ICOM radios.
+Wraps the **Web Serial API** with XON/XOFF filtering, paced chunked writes, and DTR/RTS assertion for ICOM radios.
 
-**Constants** `src/engine/serial.ts:1`
+**Constants** `src/engine/serial.ts:12`
 ```ts
 const XON = 0x11; const XOFF = 0x13
 ```
 
-**Static sniff bus** `src/engine/serial.ts:57`
+**Static sniff bus** `src/engine/serial.ts:112`
 ```ts
 class RadioSerial {
   static onSniffCallbacks: Array<(direction: 'rx'|'tx', data: Uint8Array) => void>
@@ -192,14 +196,20 @@ class RadioSerial {
   setOnDisconnect(cb: ()=>void): void
   async connect(port: SerialPort, config: RadioSerialConfig): Promise<void>
   async disconnect(): Promise<void>
-  send(data: Uint8Array): Promise<void>                 // queued, 8-byte chunked, XON/XOFF-aware
+  send(data: Uint8Array): Promise<void>                 // queued, chunked, XON/XOFF-aware, paced
   get isConnected(): boolean
   get portInfo(): { usbVendorId?: number; usbProductId?: number } | null
+  setPortName(name: string): void                        // the sniffer gate needs the config row
+  setFlowControlMode(mode: FlowControlMode): void
+  setIxany(enabled: boolean): void
+  setTxPacing(options: TxPacingOptions): void
+  get txPacing(): TxPacingOptions                        // what the loop sleeps, as clamped
 }
 ```
-- `connect` `src/engine/serial.ts:115` — opens port with `flowControl:'none'`, asserts DTR+RTS (3 retries), polls for `readable`, starts `startReadLoop()`.
-- `send` `src/engine/serial.ts:203` — serializes through `sendQueue`; per-frame XOFF budget `xoffTimeoutMs = 15000`; rejects if `closed` or writer missing.
-- `startReadLoop` `src/engine/serial.ts:251` — filters `0x11`/`0x13`, fans out to `onSniffCallbacks` (raw) and `onDataCallbacks` (filtered); auto-restarts after 500 ms if not `closed`.
+- `connect` `src/engine/serial.ts:219` — opens port with `flowControl:'none'`, asserts DTR+RTS (3 retries, once at connect — no per-burst PTT control), captures the framing the drain estimate is computed from, polls for `readable`, starts `startReadLoop()`.
+- `send` `src/engine/serial.ts:313` — serializes through `sendQueue`; per-frame XOFF budget `xoffTimeoutMs = 15000`; rejects if `closed` or writer missing.
+- `sendNow` `src/engine/serial.ts:319` — writes `chunkBytes` at a time, then sleeps `chunkDrainMs(framing, chunkBytes) + chunkPauseMs` before the next piece, **only between chunks**: waiting after the last one would hold the send queue for a full drain with nothing left to send. The wait exists because `write()` resolves when the browser has accepted the bytes, not when the radio has carried them.
+- `startReadLoop` `src/engine/serial.ts:369` — filters `0x11`/`0x13` (with IXANY the first character after an XOFF releases the state, and is still delivered as data), fans out to `onSniffCallbacks` (raw) and `onDataCallbacks` (filtered); auto-restarts after 500 ms if not `closed`.
 - `getSerialApi()` `src/engine/serial.ts:51` — returns `navigator.serial` or `undefined` (feature-detect).
 
 **Helper** `sleep(ms)` `src/engine/serial.ts:351` — `Promise`-based delay.
@@ -350,9 +360,31 @@ function currentPortFlags(portName: string): PortFlags   // resolved at the mome
 
 * `sniff` → gates `sniffer-store.addPacket()` for the port (`src/store/sniffer-store.ts:42`);
 * `raw` → gates the text path in `Transport` (`src/engine/transport.ts:88`);
-* `flowControl` → decides whether `0x11`/`0x13` are control bytes or data (`applyFlowControl()`, `src/engine/serial.ts:12`).
+* `flowControl` → decides whether `0x11`/`0x13` are control bytes or data (`applyFlowControl()`, `src/engine/serial.ts:26`);
+* `ixany` → whether any character received after an XOFF releases that state (`setIxany()`, `src/engine/serial.ts:176`);
+* `pacing` → `TxPacingOptions` for the write loop (`setTxPacing()`, `src/engine/serial.ts:186`).
 
-A packet that cannot be traced to a config row is captured, not dropped: `sniff` is true for an unknown port name, while `raw` is false — an unknown port is not assumed to be a text port. `TransportManager.applyPortFlags()` (`src/engine/transport-manager.ts:37`) is what pushes the resolved values to the live transports.
+A packet that cannot be traced to a config row is captured, not dropped: `sniff` is true for an unknown port name, while `raw` is false — an unknown port is not assumed to be a text port. `TransportManager.applyPortFlags()` (`src/engine/transport-manager.ts:39`) is what pushes the resolved values to the live transports.
+
+---
+
+### Tx pacing (`tx-pacing.ts`)
+
+The write side has to give the link time, because `writer.write()` resolving is not the radio having carried the bytes.
+
+```ts
+// src/engine/tx-pacing.ts
+const DEFAULT_TX_CHUNK_BYTES = 8      // panel range 1–64
+const DEFAULT_TX_CHUNK_PAUSE_MS = 10  // panel range 0–100
+function clampTxChunkBytes(value: number): number
+function clampTxChunkPauseMs(value: number): number
+function bitsPerByte(serial: SerialConfig): number   // start + data + parity + stop
+function chunkDrainMs(baudRate: number, bits: number, chunkBytes: number): number
+interface TxPacingOptions { chunkBytes: number; pauseMs: number; totalMs: number }
+function txPacingFromConfig(serial?: SerialConfig): TxPacingOptions
+```
+
+`totalMs` is the wait the loop sleeps, not the sum of the two numbers the operator typed: the physical part is computed from that port's framing, so 8 bytes at 9600 8N1 is 8 ms, and the same chunk at 115200 is 1 ms. Without framing (a ratflector port, or a port name the config does not have) `drainMs` is 0 — a TCP bridge delivers what the server sends — but the configured pause still applies, because that half is a wait the operator asked for rather than a physical one. `start bit` is included because "8 bits per byte" is the figure people reason with, and getting it wrong makes the wait 20% short at the default framing.
 
 ---
 
@@ -712,7 +744,7 @@ All stores use `zustand` `create`. Persisted stores use `zustand/middleware` `pe
 
 ### `useConfigStore` `src/store/config-store.ts:118`
 
-Persisted as `drats-config`, version `6` (`CURRENT_VERSION` `:18`), `migrate: migrateConfig` (`:95`). The migration is what makes a config stored by an older build match what the engine reads: `units` is dropped (it had no consumer), and the per-port flags, the flow-control mode and the engine defaults are filled in rather than left undefined, because the gates read them on every byte.
+Persisted as `drats-config`, version `7` (`CURRENT_VERSION` `:36`), `migrate: migrateConfig` (`:105`). The migration is what makes a config stored by an older build match what the engine reads: `units` is dropped (it had no consumer), and the per-port flags, the flow-control mode and the engine defaults are filled in rather than left undefined, because the gates read them on every byte. Version `7` adds the write pacing fields and clamps them the same way the Ports panel clamps them — a stored value outside the panel range would otherwise reach the write loop as an unvalidated number.
 
 ```ts
 interface ConfigState {
@@ -728,7 +760,8 @@ const DEFAULT_CONFIG: AppConfig = {
   showUtc:false,
   ports:[
     { enabled:true, type:'serial', settings:'9600', sniff:false, raw:false, name:'Radio',
-      serial:{baudRate:9600,dataBits:8,stopBits:1,parity:'none',flowControl:'xon/xoff'} },
+      serial:{baudRate:9600,dataBits:8,stopBits:1,parity:'none',flowControl:'xon/xoff',
+              chunkBytes:8,chunkPauseMs:10,ixany:true} },
     { enabled:true, type:'ratflector', settings:'', sniff:false, raw:false, name:'RAT',
       ratflector:{host:'sewx.ratflector.com',port:9000,callsign:'',password:''} }
   ],
@@ -962,8 +995,9 @@ All components are function components with no exported prop interfaces (props a
 - **Missing remote session id** — `SessionManager.setOnMissingRemoteId` `src/engine/session-mgr.ts:109` emits `[Session] Sending on local session ... with no confirmed peer id yet`.
 - **Dropped file frames** — `FileTransferEngine.setOnDrop` `src/engine/file.ts:108` emits `[File] Dropped a type=... frame for session ...`.
 - **RPC job diagnostics** — `RPCEngine.setOnJobServed/onJobError` `src/engine/rpc.ts:158` and `setOnPullSendError` emit `[RPC]` / `[File] Send ... failed` to `useEventStore`.
-- **Outgoing frame log** — `SessionManager.setOnOutgoing` `src/hooks/useDratsEngine.ts:126` and `handleFrame` `src/hooks/useDratsEngine.ts:71` emit `[Frame] →/← session=... type=... src→dst`.
-- **XON/XOFF** — `RadioSerial` filters `0x11/0x13` in read loop `src/engine/serial.ts:292`; `send` respects `xonState` with per-frame 15 s budget `src/engine/serial.ts:221`.
+- **Outgoing frame log** — `SessionManager.setOnOutgoing` `src/hooks/useDratsEngine.ts:126` and `handleFrame` `src/hooks/useDratsEngine.ts:71` emit `[Frame] →/← session=... type=... src→dst`. The `→` line is emitted after the bytes have been handed to the driver (`src/engine/session-mgr.ts:313`), so with write pacing on it shows when the link saw the frame, not when it was queued.
+- **XON/XOFF** — `RadioSerial` filters `0x11/0x13` in read loop `src/engine/serial.ts:369`; `send` respects `xonState` with per-frame 15 s budget `src/engine/serial.ts:142`. With `ixany` on, the first character after an XOFF releases the state and is still delivered as data (`src/engine/serial.ts:176`).
+- **Write pacing** — `sendNow()` `src/engine/serial.ts:319` writes `chunkBytes` bytes, then waits the drain for that framing plus the configured pause before the next piece (`src/engine/tx-pacing.ts`). The Files tab prints the values in use for the selected port, so a field log can be read against the numbers the loop actually slept.
 - **Callsign validation** — `handleFrame` `src/hooks/useDratsEngine.ts:43` drops frames with `!isValidCallsign(sourceStation)`.
 
 ---

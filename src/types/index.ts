@@ -121,6 +121,15 @@ export interface SerialConfig {
   stopBits: number
   parity: 'none' | 'even' | 'odd'
   flowControl: FlowControlMode
+  // Write-loop pacing, consumed by `RadioSerial.sendNow()` through `txPacingFromConfig()`: the loop
+  // sleeps the drain time for this framing plus this pause between chunks. `writer.write()` resolves
+  // when the browser has accepted the bytes, not when the radio has carried them, so without a wait
+  // the loop runs far ahead of the link.
+  chunkBytes: number
+  chunkPauseMs: number
+  // IXANY: any character resumes after an XOFF. The reference has it on by default, which is why a
+  // peer that says XOFF once and then keeps sending data is not stuck for the whole XOFF budget.
+  ixany: boolean
 }
 
 export interface RatflectorConfig {

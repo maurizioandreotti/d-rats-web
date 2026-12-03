@@ -1542,6 +1542,13 @@ ol li {
   font-size: 12px;
 }
 
+/* The write-pacing readout is the number the write loop sleeps, so it is shown as derived text
+   rather than as another editable field. */
+.port-flag-readout {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .port-actions {
   display: flex;
   gap: 6px;

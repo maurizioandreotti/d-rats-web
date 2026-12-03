@@ -29,11 +29,13 @@ export class TransportManager {
     }
   }
 
-  // Applied at connect and again whenever the config panel changes, so the per-port checkboxes reach a
+  // Applied at connect and again whenever the config panel changes, so the per-port settings reach a
   // port that is already running without a reconnect: sniff decides whether this port's bytes are
-  // captured by the Sniffer panel, raw decides whether bytes that are not a decodable frame are text.
-  // Both flags are read at the moment of use, not captured at connect, which is what makes the hot
-  // update work.
+  // captured by the Sniffer panel, raw decides whether bytes that are not a decodable frame are text,
+  // flowControl and ixany decide how the incoming 0x11/0x13 are read, and the pacing numbers decide
+  // what the write loop does between chunks. All are read at the moment of use, not captured at
+  // connect, which is what makes the hot update work. The framing the drain estimate is computed from
+  // cannot change without reopening the port, so that part is taken from `connect()`.
   applyPortFlags(): void {
     for (const [name, { serial, transport }] of this.serialTransports) {
       this.applyFlagsFor(name, serial, transport)
@@ -46,6 +48,8 @@ export class TransportManager {
     // config row it belongs to.
     serial.setPortName(name)
     serial.setFlowControlMode(flags.flowControl)
+    serial.setIxany(flags.ixany)
+    serial.setTxPacing(flags.pacing)
     transport.setRawMode(flags.raw)
   }
 
@@ -215,6 +219,11 @@ export class TransportManager {
         // Web Serial has no xonxoff, so `open()` always gets 'none'; this is the mode the read loop
         // uses to decide whether 0x11/0x13 in what arrives are control bytes or data.
         flowControl: flags.flowControl,
+        // Resolved through the same clamps the panel uses, so what the write loop starts with is what
+        // the Files tab reports.
+        chunkBytes: flags.pacing.chunkBytes,
+        chunkPauseMs: flags.pacing.pauseMs,
+        ixany: flags.ixany,
       })
 
       // Warm-up at connect, which is also the first frame after an idle gap, so it goes through

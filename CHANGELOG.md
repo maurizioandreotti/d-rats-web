@@ -8,6 +8,9 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 * Documentation overhaul: `docs/architecture.md`, `docs/protocols.md`, `docs/api-reference.md`, `docs/development.md`, `docs/deployment.md`, `docs/testing.md`, `CONTRIBUTING.md`, `SECURITY.md`.
 * Config panel: every field now reaches the engine or is removed (#19). `src/store/config-coverage.test.ts` fails if an `AppConfig` field is read only by the panel that writes it.
 * Per-port rows in the Ports panel (`components/SerialConnect.tsx`, serial ports only): `Sniff`, `Raw text`, `Flow control`, read live through `engine/port-flags.ts` so a change reaches a port that is already connected without a reconnect.
+* Write-path pacing for serial ports (`src/engine/tx-pacing.ts`, #18): the write loop now gives the link time between pieces. `chunkBytes` (default 8, panel range 1–64) is how much is written at a time, `chunkPauseMs` (default 10, panel range 0–100) is the wait on top of the physical part, and that physical part is computed from the port's own framing — `bitsPerByte()` counts the start bit, so 8N1 is 10 bits/byte, and `chunkDrainMs(9600, 10, 8)` is 8 ms. The wait falls only **between** chunks: waiting after the last one would hold the send queue for a full drain with nothing left to send. A ratflector port has no drain (a TCP bridge delivers what the server sends), but the configured pause still applies. Persist version `7` carries the three fields and clamps them the way the panel clamps them.
+* `ixany` (`src/engine/serial.ts:176`, default on, matching the reference): a character received while in XOFF state releases that state, and is still delivered as data — the flag is about the state, not about dropping bytes.
+* Ports panel: Chunk / Pause / IXANY rows, and the total wait per port that the loop actually sleeps (drain + pause), which is the number the Files tab reports for the selected port.
 * `utils/format.ts`: `formatTime(ts, showUtc)` used by EventLog, ChatPanel, PingPanel, StationsList and SnifferPanel; `displayName(callsign, myName)`.
 
 ### Changed
@@ -15,6 +18,8 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 * `raw` is off by default and gates only the text path in `Transport` (the reference's compat mode). A complete line is delivered as soon as the flag is in force; a partial line still waits for its terminator.
 * `flowControl` decides whether `0x11`/`0x13` in the incoming stream are control bytes or data (`applyFlowControl()` in `engine/serial.ts`). Web Serial has no xonxoff option, so `open()` always gets `flowControl: 'none'` — the setting is an interpretation, not a driver mode.
 * `signOffMessage` is sent as a status on disconnect, before the port closes.
+* The Events TX line is printed after the bytes have been handed to the driver (`src/engine/session-mgr.ts:313`), not when the frame was queued. With write-side pacing the two can be seconds apart, and a field log that prints the line at queue time reads as "we sent it" while the link was still carrying the previous block.
+* The Ports panel states that the app does not assert PTT itself: DTR/RTS are asserted once at connect and there is no per-burst key control. The reference's `compat_delay` flush is deliberately not ported — Web Serial exposes no such flush, and the configured pause is the part that actually applies here.
 
 ## [0.1.2] — 2026-05-11
 * PWA: `vite-plugin-pwa` `autoUpdate`, workbox cache for `**/*.{js,css,html,svg,png,ico,json}` and OSM tiles `CacheFirst` 30 d (`vite.config.ts:8`).

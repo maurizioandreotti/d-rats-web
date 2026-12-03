@@ -1,4 +1,13 @@
 import type { FlowControlMode } from '../types'
+import {
+  DEFAULT_TX_CHUNK_BYTES,
+  DEFAULT_TX_CHUNK_PAUSE_MS,
+  bitsPerByte,
+  chunkDrainMs,
+  clampTxChunkBytes,
+  clampTxChunkPauseMs,
+  type TxPacingOptions,
+} from './tx-pacing'
 
 export const XON = 0x11
 export const XOFF = 0x13
@@ -9,19 +18,32 @@ export const XOFF = 0x13
 // the transport, with 'xon/xoff' they are control bytes and are consumed here.
 //
 // It is a separate function so a test can prove the configured value is what decides it.
+//
+// IXANY is the other half of the choice. A peer that says XOFF and then keeps sending data does not
+// send the XON that would release us; with IXANY the first character after the XOFF releases us, and
+// that character is still data, so it reaches the transport instead of being eaten as a control byte.
+// Without IXANY we sit on the XOFF state until the write-side budget runs out.
 export function applyFlowControl(
   data: Uint8Array,
   xonState: boolean,
   mode: FlowControlMode,
+  ixany = true,
 ): { data: Uint8Array; xonState: boolean } {
   if (mode === 'none') return { data, xonState }
 
   const filtered: number[] = []
   let xon = xonState
   for (const byte of data) {
-    if (byte === XOFF) xon = false
-    else if (byte === XON) xon = true
-    else filtered.push(byte)
+    if (byte === XOFF) {
+      xon = false
+      continue
+    }
+    if (byte === XON) {
+      xon = true
+      continue
+    }
+    if (!xon && ixany) xon = true
+    filtered.push(byte)
   }
   return { data: new Uint8Array(filtered), xonState: xon }
 }
@@ -34,6 +56,9 @@ export interface RadioSerialConfig {
   // The panel's choice for this port. It is not passed to `open()` (Web Serial has no xonxoff), it
   // decides how the read loop interprets 0x11/0x13.
   flowControl: FlowControlMode
+  chunkBytes: number
+  chunkPauseMs: number
+  ixany: boolean
 }
 
 interface SerialPortRequestOptions {
@@ -115,6 +140,12 @@ export class RadioSerial {
 
   private xonState = true
   private xoffTimeoutMs = 15000
+  private ixany = true
+  private chunkBytes = DEFAULT_TX_CHUNK_BYTES
+  private chunkPauseMs = DEFAULT_TX_CHUNK_PAUSE_MS
+  // The framing the drain estimate is computed from is fixed by `open()`, so it is captured at
+  // connect. The pacing numbers sitting on top of it can change without a reconnect.
+  private framing = { baudRate: 9600, bitsPerByte: 10 }
   private readLoopActive = false
   private closed = false
   private disconnectNotified = false
@@ -140,6 +171,26 @@ export class RadioSerial {
 
   get flowControlMode(): FlowControlMode {
     return this.flowMode
+  }
+
+  setIxany(enabled: boolean): void {
+    this.ixany = enabled
+  }
+
+  get ixanyEnabled(): boolean {
+    return this.ixany
+  }
+
+  // The numbers the write loop will use for this port, as clamped by the same functions the Config
+  // panel clamps through — so the pause shown in the Files tab is the pause the loop sleeps.
+  setTxPacing(options: TxPacingOptions): void {
+    this.chunkBytes = clampTxChunkBytes(options.chunkBytes)
+    this.chunkPauseMs = clampTxChunkPauseMs(options.pauseMs)
+  }
+
+  get txPacing(): TxPacingOptions {
+    const drainMs = chunkDrainMs(this.framing.baudRate, this.framing.bitsPerByte, this.chunkBytes)
+    return { chunkBytes: this.chunkBytes, pauseMs: this.chunkPauseMs, totalMs: drainMs + this.chunkPauseMs }
   }
 
   setOnData(cb: (data: Uint8Array) => void): void {
@@ -169,6 +220,10 @@ export class RadioSerial {
     this.closed = false
     this.disconnectNotified = false
     this.flowMode = config.flowControl
+    this.ixany = config.ixany
+    this.framing = { baudRate: config.baudRate, bitsPerByte: bitsPerByte(config) }
+    this.chunkBytes = clampTxChunkBytes(config.chunkBytes)
+    this.chunkPauseMs = clampTxChunkPauseMs(config.chunkPauseMs)
     this.xonState = true
 
     if (port.readable || port.writable) {
@@ -268,7 +323,11 @@ export class RadioSerial {
     }
 
     console.log('[RadioSerial] send() called with', data.length, 'bytes')
-    const chunk = 8
+    const chunk = this.chunkBytes
+    // Drain time for the configured framing plus the configured pause. `write()` resolves when the
+    // browser has accepted the bytes, so this wait is the only thing that keeps the loop from running
+    // ahead of the radio.
+    const waitMs = chunkDrainMs(this.framing.baudRate, this.framing.bitsPerByte, chunk) + this.chunkPauseMs
     // One XOFF budget for the whole frame, not per chunk. Per-chunk it was
     // xoffTimeoutMs *times the chunk count* — a 1KB frame could sit here for
     // half an hour — and since send() now queues, that stalls every other
@@ -299,6 +358,10 @@ export class RadioSerial {
       if (this.closed) {
         throw new Error('Serial port disconnected during write')
       }
+
+      // Only between chunks. Waiting after the last one would hold the send queue for a full drain
+      // with nothing left to send.
+      if (end < data.length && waitMs > 0) await sleep(waitMs)
     }
     console.log('[RadioSerial] send() completed')
   }
@@ -343,7 +406,7 @@ export class RadioSerial {
 
           console.log('[RadioSerial] Read', value.length, 'bytes:', Array.from(value.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join(' '))
 
-          const gate = applyFlowControl(value, this.xonState, this.flowMode)
+          const gate = applyFlowControl(value, this.xonState, this.flowMode, this.ixany)
           this.xonState = gate.xonState
 
           for (const cb of RadioSerial.onSniffCallbacks) {

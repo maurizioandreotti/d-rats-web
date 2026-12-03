@@ -86,3 +86,26 @@ describe('SessionManager port routing', () => {
     expect(outgoingCallback).toHaveBeenCalledWith(expect.anything(), undefined)
   })
 })
+
+describe('the outgoing event line', () => {
+  it('is printed after the bytes have been handed to the driver, not when the frame was queued', async () => {
+    const sessionMgr = new SessionManager()
+    sessionMgr.setStation('W1AAA')
+    const order: string[] = []
+
+    // The callback is the write: it resolves when the frame has actually gone out, which with
+    // write-side pacing is a moment after it was queued. A field log that printed the line at queue
+    // time said "we sent it" while the link was still carrying the previous block — one of the reasons
+    // the ~0.5 KB upload looked like a protocol problem rather than a pacing problem.
+    sessionMgr.setOutgoingCallback(async () => {
+      order.push('queued')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      order.push('written')
+    })
+    sessionMgr.setOnOutgoing(() => order.push('event line'))
+
+    await sessionMgr.outgoing(makeFrame('W1BBB'))
+
+    expect(order).toEqual(['queued', 'written', 'event line'])
+  })
+})

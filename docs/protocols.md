@@ -190,10 +190,11 @@ The browser client `RatflectorConnection.connect :32` dials `bridgeUrl||ws://loc
 
 WSL2 note (`AGENTS.md:99`): the `localhost` proxy breaks upgrade; use `http://<WSL-VM-IP>:9001`.
 
-## 9. Serial Link Behaviour — `serial.ts:56`, `transport-manager.ts:146`
+## 9. Serial Link Behaviour — `serial.ts:111`, `transport-manager.ts:178`
 
-* **Flow** XON `0x11` / XOFF `0x13` (`:1`) filtered in the read loop; write respects a single per-frame XOFF budget `15000` (`:87`) rather than per-chunk, so a stalled peer doesn't hold the queue for minutes.
-* **DTR/RTS** asserted `true/true` three times (`:145`) before `readLoop`; needed for ICOM USB dongle power.
+* **Flow** XON `0x11` / XOFF `0x13` (`:12`, `:13`) filtered in the read loop; write respects a single per-frame XOFF budget `15000` (`:142`, used at `:335`) rather than per-chunk, so a stalled peer doesn't hold the queue for minutes. With `ixany` on (the default, as in the reference), a character received while in XOFF state releases that state **and is still delivered as data** — the flag is about the state, not about dropping bytes.
+* **Write pacing** (`tx-pacing.ts`): after each piece the write loop waits `chunkDrainMs(framing, chunkBytes) + chunkPauseMs` before writing the next, because `writer.write()` resolving is the browser having accepted the bytes, not the radio having carried them. `chunkBytes` is 8 by default (panel range 1–64) and the pause is 10 ms (range 0–100); the physical half comes from that port's framing, so the same chunk is 8 ms at 9600 8N1 and 1 ms at 115200. The wait is applied only between pieces, never after the last one, so the send queue is not held for a drain with nothing left to send.
+* **DTR/RTS** asserted `true/true` three times before `readLoop`; needed for ICOM USB dongle power. Set once at connect, and the app never asserts push-to-talk: there is no per-burst key control, so the radio (or the operator) decides when the carrier is open.
 * **Warmup** on connect (`transport-manager.ts:146`): `DDT2Frame{magic 0x22, seq 0, session 0, type 254, s '!', d '!', length 16, data 16×0x01}`, `compress false` — wakes radio from power-save.
 * **Callsign guard**: `isValidCallsign :6` regex `^[A-Za-z]{1,2}\d[A-Za-z0-9]{1,4}([-/][A-Za-z0-9]{1,3})?$` — checked on every `handleFrame` src (`useDratsEngine.ts:43`) and `parseIcomGps :191` to drop corrupted frames before they pollute `heardStations`.
 

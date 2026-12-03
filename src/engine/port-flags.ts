@@ -1,5 +1,6 @@
 import { useConfigStore } from '../store/config-store'
 import type { AppConfig } from '../types'
+import { txPacingFromConfig, type TxPacingOptions } from './tx-pacing'
 
 export type PortFlag = 'sniff' | 'raw'
 export type FlowControlMode = 'xon/xoff' | 'none'
@@ -8,16 +9,21 @@ export interface PortFlags {
   sniff: boolean
   raw: boolean
   flowControl: FlowControlMode
+  ixany: boolean
+  pacing: TxPacingOptions
 }
 
-// The three per-port settings have to decide something the engine actually does, otherwise the panel
-// is a row that changes nothing. They were stored by the config layer and read by nobody, and there
-// was no UI for them at all, so an operator could not even set them:
+// Each per-port setting has to decide something the engine actually does, otherwise the panel is a row
+// that changes nothing. They were stored by the config layer and read by nobody, and there was no UI
+// for them at all, so an operator could not even set them:
 //
 //   sniff       — this port's traffic is copied to the Sniffer panel;
 //   raw         — this port is a text port: bytes that do not form a decodable DDT2 span are handled
 //                 as text instead of being reported as a broken frame;
-//   flowControl — whether 0x11/0x13 in the incoming stream are flow bytes or data.
+//   flowControl — whether 0x11/0x13 in the incoming stream are flow bytes or data;
+//   ixany       — whether any character received while in XOFF state releases that state;
+//   pacing      — how many bytes the write loop hands to the driver at a time, and how long it waits
+//                 for the link to carry them before the next piece.
 //
 // Reading them through the store (not through a config object captured at connect) is what makes a
 // change take effect on a port that is already connected.
@@ -30,6 +36,8 @@ export function portFlags(config: AppConfig, portName: string): PortFlags {
     sniff: port ? port.sniff : true,
     raw: port ? port.raw : false,
     flowControl: port?.serial?.flowControl ?? 'xon/xoff',
+    ixany: port?.serial?.ixany ?? true,
+    pacing: txPacingFromConfig(port?.serial),
   }
 }
 

@@ -3,6 +3,13 @@ import { useConfigStore } from '../store/config-store'
 import { usePortStore } from '../store/port-store'
 import { useRatflectorListStore, DEFAULT_RATFLECTOR_HOST, VERIFIED_AT } from '../store/ratflector-list-store'
 import type { FlowControlMode, PortConfig } from '../types'
+import {
+  DEFAULT_TX_CHUNK_BYTES,
+  DEFAULT_TX_CHUNK_PAUSE_MS,
+  clampTxChunkBytes,
+  clampTxChunkPauseMs,
+  txPacingFromConfig,
+} from '../engine/tx-pacing'
 
 interface SerialConnectProps {
   onConnect: (name: string, config: PortConfig) => Promise<void>
@@ -134,6 +141,9 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
         stopBits: 1,
         parity: 'none',
         flowControl: 'xon/xoff',
+        chunkBytes: DEFAULT_TX_CHUNK_BYTES,
+        chunkPauseMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+        ixany: true,
       }
     } else {
       port.ratflector = {
@@ -163,6 +173,9 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
           const msg = portMessages[port.name] ?? ''
           const isConnecting = connecting === port.name || status === 'connecting'
           const isConnected = status === 'connected'
+          // Shown per port because the drain part is computed from that port's framing: the same chunk
+          // size is a shorter wait on a 115200 port than on a 9600 one.
+          const pacing = port.serial ? txPacingFromConfig(port.serial) : null
 
           return (
             <div key={i} className={`port-card ${isConnected ? 'active' : ''}`}>
@@ -211,6 +224,50 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
                       <option value="none">None</option>
                     </select>
                   </label>
+                  <label title="IXANY: any character received after an XOFF releases the XOFF state, and is still delivered as data">
+                    <input
+                      type="checkbox"
+                      checked={port.serial.ixany}
+                      onChange={(e) => updatePort(i, { serial: { ...port.serial!, ixany: e.target.checked } })}
+                    />
+                    IXANY
+                  </label>
+                  <label title="Bytes handed to the driver at a time">
+                    Chunk
+                    <input
+                      type="number"
+                      min={1}
+                      max={64}
+                      value={port.serial.chunkBytes}
+                      onChange={(e) =>
+                        updatePort(i, {
+                          serial: { ...port.serial!, chunkBytes: clampTxChunkBytes(Number(e.target.value)) },
+                        })
+                      }
+                    />
+                    B
+                  </label>
+                  <label title="Pause after each chunk, on top of the time the link needs to carry it">
+                    Pause
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={port.serial.chunkPauseMs}
+                      onChange={(e) =>
+                        updatePort(i, {
+                          serial: { ...port.serial!, chunkPauseMs: clampTxChunkPauseMs(Number(e.target.value)) },
+                        })
+                      }
+                    />
+                    ms
+                  </label>
+                  {pacing && (
+                    <span className="port-flag-readout">
+                      {pacing.totalMs} ms between writes ({pacing.totalMs - pacing.pauseMs} ms to carry{' '}
+                      {pacing.chunkBytes} B + {pacing.pauseMs} ms pause)
+                    </span>
+                  )}
                 </div>
               )}
               {port.type === 'serial' && port.serial && !isConnected && (
@@ -249,16 +306,32 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
       </div>
 
       <p className="help-text">
-        These flags are read at the moment they are used, so a change applies to a port that is already
-        connected. Sniff decides whether this port's bytes reach the Sniffer panel; Raw text decides
-        whether bytes that do not form a decodable DDT2 frame are handled as chat text; Flow control
-        decides whether 0x11/0x13 in what arrives are control bytes or data. They are columns of the
+        These settings are read at the moment they are used, so a change applies to a port that is
+        already connected. Sniff decides whether this port's bytes reach the Sniffer panel; Raw text
+        decides whether bytes that do not form a decodable DDT2 frame are handled as chat text; Flow
+        control decides whether 0x11/0x13 in what arrives are control bytes or data; IXANY decides
+        whether any character received after an XOFF releases that state. They are columns of the
         reference's radio panel, so they are shown for serial ports only: a ratflector port has no text
         path, and its packets are not captured.
       </p>
       <p className="help-text">
         Raw text is off by default. That is a change from the previous build, where text from a peer that
         does not frame was always shown in chat: now it is shown only for a port with the box ticked.
+      </p>
+      <p className="help-text">
+        Chunk and Pause are the write side. The app hands the driver a small piece, then waits for the
+        link to have carried it before the next piece: the wait is the drain time for this port's framing
+        plus the pause configured on top. A write resolving is not the radio having sent the bytes — the
+        browser accepts them immediately — so without this wait the loop runs far ahead of the link, which
+        is what the ~0.5 KB upload failure in issue #18 looks like from the sender's side. The drain part
+        is computed per port from its baud rate and framing, so the number shown here is what the loop
+        sleeps, not what was typed.
+      </p>
+      <p className="help-text">
+        The app never asserts PTT itself. DTR/RTS are set once when the port opens and stay asserted, as
+        the reference does: the radio keys up when its data channel has something to carry. The wait above
+        is the only pacing the app can offer — it gives the transmitter time from key-up, it does not
+        control the key.
       </p>
 
       {showAdd && (

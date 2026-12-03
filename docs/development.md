@@ -56,7 +56,7 @@ Described fully in [`architecture.md`](./architecture.md#2-repository-layout). K
 
 ## Working with Hardware
 
-* **Serial** (`src/engine/serial.ts:115`): `connect` closes stale streams, `open` with `flowControl:'none'`, asserts DTR/RTS, starts `startReadLoop :251` with XON/XOFF filtering. Use the **Sniffer** tab (`src/components/SnifferPanel.tsx:1`) to see raw RX/TX.
+* **Serial** (`src/engine/serial.ts:219`): `connect` closes stale streams, `open` with `flowControl:'none'`, asserts DTR/RTS once, captures the framing the write pacing is computed from, starts `startReadLoop :369` with XON/XOFF filtering. `sendNow :319` writes `chunkBytes` bytes then waits for the link to carry them before the next piece. Use the **Sniffer** tab (`src/components/SnifferPanel.tsx:1`) to see raw RX/TX.
 * **Warmup frame** (`src/engine/transport-manager.ts:146`): `type 254, session 0, magic 0x22, 16×0x01` — sent on every serial connect.
 * **WSL2** quirk: `localhost` WebSocket proxy breaks upgrade; use `ws://<VM-IP>:9001` (`src/engine/ratflector.ts:40`).
 

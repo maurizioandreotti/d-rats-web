@@ -38,7 +38,7 @@
 .
 ├── src/
 │   ├── engine/                 # Protocol & I/O — no React imports (except 2 store reads in authenticated-transport.ts)
-│   │   ├── serial.ts           # Web Serial wrapper, XON/XOFF, DTR/RTS, queued 8-byte writes  :51, :115, :203, :251
+│   │   ├── serial.ts           # Web Serial wrapper, XON/XOFF, DTR/RTS, queued paced writes  :104, :111, :219, :313, :369
 │   │   ├── ddt2.ts             # DDT2 frame codec: header 25 B, yEnc, zlib, CRC  :5, :22, :56, :72, :112
 │   │   ├── crc.ts              # CRC-CCITT 0x1021  :1, :18
 │   │   ├── yencode.ts          # yEnc escape (OFFSET 64, ESC '=')  :1, :8
@@ -88,9 +88,9 @@
 ### 4.1 Serial — `serial.ts:56`
 
 * `getSerialApi() :51` feature-detects `navigator.serial`; `requestPort()`/`getKnownPorts()` wrap it.
-* `connect(port, config) :115` closes any stale streams, `port.open({baudRate, dataBits, stopBits, parity, flowControl:'none'})`, asserts DTR+RTS three times with 200 ms backoff (ICOM power), verifies DTR, then `startReadLoop()`.
-* **Write path**: `send()` → `sendQueue` chain (`:201`) → `sendNow()` chunks 8 B, `writer.write()`, per-frame XOFF budget 15 s (`:221`), fans each chunk to `onSniffCallbacks('tx')`. Failures reject the caller via the queue without wedging it.
-* **Read path**: `startReadLoop() :251` polls up to 10 s for `readable`, then `reader.read()` loop: filters `0x11` XON / `0x13` XOFF into `xonState`, forwards raw bytes to `onSniffCallbacks('rx')`, filtered bytes to `onDataCallbacks`. Restarts after 500 ms if `!closed`.
+* `connect(port, config) :219` closes any stale streams, `port.open({baudRate, dataBits, stopBits, parity, flowControl:'none'})`, asserts DTR+RTS three times with 200 ms backoff (ICOM power) — once at connect, with no per-burst key control, so the app never asserts PTT itself — captures the framing the drain estimate is computed from, verifies DTR, then `startReadLoop()`.
+* **Write path**: `send()` → `sendQueue` chain (`:313`) → `sendNow()` (`:319`) writes `chunkBytes` bytes, `writer.write()`, then sleeps `chunkDrainMs(framing, chunkBytes) + chunkPauseMs` **between** pieces (`engine/tx-pacing.ts`), per-frame XOFF budget 15 s, fans each chunk to `onSniffCallbacks('tx')`. Failures reject the caller via the queue without wedging it. The wait is there because `write()` resolving means the browser accepted the bytes, not that the radio carried them; waiting after the last chunk would hold the send queue for a full drain with nothing left to send.
+* **Read path**: `startReadLoop() :369` polls up to 10 s for `readable`, then `reader.read()` loop: filters `0x11` XON / `0x13` XOFF into `xonState` (with `ixany`, the first character received after an XOFF releases that state, and is still delivered as data), forwards raw bytes to `onSniffCallbacks('rx')`, filtered bytes to `onDataCallbacks`. Restarts after 500 ms if `!closed`.
 
 ### 4.2 DDT2 Codec — `ddt2.ts:5`
 
@@ -118,7 +118,7 @@
 
 * Owns `serialTransports: Map<name,{serial,transport}>` and `ratflectorTransports: Map<name,RatflectorConnection>`.
 * `registerSerialTransport :55` — the single place a port becomes known to the manager, and the place where its configured flags and gate values are applied, so a transport wired by any path gets what is configured *now* rather than what was captured at construction.
-* `applyPortFlags :37` — for each serial port: `serial.setPortName(name)` (the sniffer gate needs the row on every packet), `serial.setFlowControlMode(flags.flowControl)`, `transport.setRawMode(flags.raw)`. Run at connect and again on every config change (`hooks/useDratsEngine.ts:485`), which is what makes a checkbox in the Ports panel reach a port that is already running.
+* `applyPortFlags :39` — for each serial port: `serial.setPortName(name)` (the sniffer gate needs the row on every packet), `serial.setFlowControlMode(flags.flowControl)`, `serial.setIxany(flags.ixany)`, `serial.setTxPacing(flags.pacing)`, `transport.setRawMode(flags.raw)`. Run at connect and again on every config change (`hooks/useDratsEngine.ts:485`), which is what makes a change in the Ports panel reach a port that is already running. The framing the drain estimate is computed from cannot change without reopening the port, so that half is taken from `connect()` and only the wait is hot-applied.
 * `applyTransmitGateOptions :25` — pushes `gateOptionsFromConfig()` to the serial transports; ratflector ports are skipped, a TCP bridge has no key-up.
 * `connectSerial :174` — `requestPort()`, new `RadioSerial+Transport`, wire `onFrame→onFrame(name)`, `onGpsString→handleRawGps`, `onRawText→handleRawText`, `onDecodeError→eventLog`, connect at `config.serial.baudRate`, **warmup frame** `type 254, session 0, magic 0x22, s='!', d='!', data 16×0x01, uncompressed` (`:222`).
 * `connectRatflector :234` — delegates to `RatflectorConnection.connect(host,port,callsign,password,bridgeUrl)` and stores it.
@@ -268,7 +268,7 @@ Radio bytes → RadioSerial.readLoop (filter XON/XOFF) → Transport.onSerialDat
 UI action → chat/file/rpc engine.send* → SessionManager.outgoing
   → stamp sourceStation, default dest CQCQCQ, resolve port by heard-on-port
   → rewrite sessionId local→remote for negotiated sessions
-  → TransportManager.sendFrame(portName) → Transport.sendFrame → RadioSerial.send (queue, 8-B chunks, XOFF)
+  → TransportManager.sendFrame(portName) → Transport.sendFrame → RadioSerial.send (queue, paced chunks, XOFF)
   → sniffer('tx') + onOutgoing event log
 ```
 

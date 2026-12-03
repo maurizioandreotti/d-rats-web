@@ -26,10 +26,11 @@ All protocol layers are tested **in-memory** without serial/WebSocket:
 | `file-transfer.test.ts` | Full handshake `NEW(5)` → offer `[u32LE size][name]` → auto `OK` → windowed `DAT/REQACK/ACK` → `inflate` & `endSession`; rejection & `cancelTransfer` paths | Two `SessionManager+FileTransferEngine` pairs wired callback-to-callback (no serial) |
 | `rpc.test.ts` | `FILE_LIST`/`PULL`/`DELETE` dict codec (`US/RS/GS`), pull fire-and-forget triggers peer `sendFile`, gates `allowRemoteFileTransfers` / `remoteDeletePassword` | Two `RPCEngine` instances sharing an in-memory `FileProvider` |
 | `gps.test.ts` | NMEA `$GPGGA/$GPRMC/$GPGLL`, GPS-A `$$CRC` MIC tolerance, `APRS_DATA_TYPE_IDS`, `distance`/`bearing`/`toMaidenhead` | Fixture strings through `parseNmea`/`parseIcomGps` (`src/engine/gps.ts:42`) |
-| `port-flags.test.ts` | Each per-port flag decides something the engine does, and a config change reaches a transport that is already connected | `TransportManager.registerSerialTransport()` + `applyPortFlags()` against a serial stub — the production wiring, no test-only API |
+| `port-flags.test.ts` | Each per-port flag decides something the engine does (`sniff`, `raw`, `flowControl`, `ixany`, the pacing pair), and a config change reaches a transport that is already connected | `TransportManager.registerSerialTransport()` + `applyPortFlags()` against a serial stub — the production wiring, no test-only API |
+| `tx-pacing.test.ts` | The drain estimate counts the start bit (8N1 = 10 bits/byte), the clamps match the ranges the panel offers, `totalMs` is the wait the loop actually sleeps, a port without framing still gets the configured pause, and the wait falls **between** chunks and not after the last one | Pure functions + `registerSerialTransport()` against a stub that records when each piece was written |
 | `sniffer-store.test.ts` | `addPacket` is gated by the port's `sniff` flag | Store + `currentPortFlags()` against the default config |
 | `format.test.ts` | `formatTime()` prints the clock `showUtc` asks for; `displayName()` falls back to the callsign | Pure functions |
-| `config-coverage.test.ts` | No `AppConfig` field is write-only: each one is read outside the type and the store; the migration clamps the engine values and drops `units` | Reads `src/types/index.ts` and walks `src/` for each field name |
+| `config-coverage.test.ts` | No config field is write-only: each one is read outside the type and the store, `SerialConfig` fields included (`nestedInterfaceFields()`); the migration clamps the engine values and drops `units` | Reads `src/types/index.ts` and walks `src/` for each field name |
 
 ## Writing New Tests
 

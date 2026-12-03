@@ -31,15 +31,19 @@ function sourceFiles(): Array<{ path: string; text: string }> {
   return files
 }
 
-function appConfigFields(): string[] {
+function nestedInterfaceFields(name: string): string[] {
   const source = readFileSync('src/types/index.ts', 'utf8')
-  const match = source.match(/export interface AppConfig \{([^}]*)\}/)
-  if (!match) throw new Error('AppConfig interface not found in src/types/index.ts')
+  const match = source.match(new RegExp(`export interface ${name} \\{([^}]*)\\}`))
+  if (!match) throw new Error(`${name} interface not found in src/types/index.ts`)
   return match[1]!
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => /^[a-zA-Z][a-zA-Z0-9]*\??:/.test(line))
     .map((line) => line.split(':')[0]!.replace('?', ''))
+}
+
+function appConfigFields(): string[] {
+  return nestedInterfaceFields('AppConfig')
 }
 
 describe('config coverage', () => {
@@ -51,6 +55,13 @@ describe('config coverage', () => {
   })
 
   it.each(fields)('%s is read somewhere other than the type and the store', (field) => {
+    const consumers = files.filter((f) => new RegExp(`\\b${field}\\b`).test(f.text))
+    expect(consumers.map((f) => f.path)).not.toEqual([])
+  })
+
+  // The framing block is checked the same way, because the pacing values live there: a serial field
+  // that only the panel writes is the same failure as an AppConfig field that only the panel writes.
+  it.each(nestedInterfaceFields('SerialConfig'))('SerialConfig %s is read somewhere other than the type and the store', (field) => {
     const consumers = files.filter((f) => new RegExp(`\\b${field}\\b`).test(f.text))
     expect(consumers.map((f) => f.path)).not.toEqual([])
   })
@@ -132,12 +143,21 @@ describe('config → engine values', () => {
         stopBits: 1,
         parity: 'none' as const,
         flowControl: 'none' as const,
+        chunkBytes: 200,
+        chunkPauseMs: 150,
+        ixany: true,
       },
     }
     expect(portFlags({ ...base, ports: [port] }, 'Radio')).toEqual({
       sniff: true,
       raw: false,
       flowControl: 'none',
+      ixany: true,
+      // Outside the panel's ranges, so what the write loop uses is the clamped pair — the same rule as
+      // the block size: the number the operator can read on screen is the number the engine acts on.
+      // 64 bytes at 9600 8N1 is 67 ms of air time, so the reported total is the wait, not the sum of
+      // the two numbers typed.
+      pacing: { chunkBytes: 64, pauseMs: 100, totalMs: 167 },
     })
   })
 })

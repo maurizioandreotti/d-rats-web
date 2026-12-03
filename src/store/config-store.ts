@@ -17,6 +17,12 @@ import {
   clampWarmupIdleSeconds,
   clampWarmupLength,
 } from '../engine/transmit-gate'
+import {
+  DEFAULT_TX_CHUNK_BYTES,
+  DEFAULT_TX_CHUNK_PAUSE_MS,
+  clampTxChunkBytes,
+  clampTxChunkPauseMs,
+} from '../engine/tx-pacing'
 
 interface ConfigState {
   config: AppConfig
@@ -27,7 +33,7 @@ interface ConfigState {
   resetConfig: () => void
 }
 
-const CURRENT_VERSION = 6
+const CURRENT_VERSION = 7
 
 const DEFAULT_CONFIG: AppConfig = {
   myCallsign: '',
@@ -50,6 +56,9 @@ const DEFAULT_CONFIG: AppConfig = {
         stopBits: 1,
         parity: 'none',
         flowControl: 'xon/xoff',
+        chunkBytes: DEFAULT_TX_CHUNK_BYTES,
+        chunkPauseMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+        ixany: true,
       },
     },
     {
@@ -91,7 +100,8 @@ const DEFAULT_CONFIG: AppConfig = {
 //   GPS distances, which nothing here displays. A stored config from before v6 still carries it, so
 //   without this the value would come back as a field that changes nothing.
 // - The per-port flags and the engine defaults are filled in for a stored config that predates them,
-//   rather than left undefined, because the gates read them on every byte.
+//   rather than left undefined, because the gates read them on every byte. Version 7 adds the write-
+//   loop pacing and IXANY, which older installs never stored.
 export function migrateConfig(persisted: unknown): { config: AppConfig } {
   const stored = (persisted as { config?: Partial<AppConfig> })?.config
   const merged: Record<string, unknown> = { ...DEFAULT_CONFIG, ...stored }
@@ -106,7 +116,17 @@ export function migrateConfig(persisted: unknown): { config: AppConfig } {
     ...p,
     sniff: p.sniff ?? false,
     raw: p.raw ?? false,
-    serial: p.serial ? { ...p.serial, flowControl: p.serial.flowControl ?? 'xon/xoff' } : p.serial,
+    serial: p.serial
+      ? {
+        ...p.serial,
+        flowControl: p.serial.flowControl ?? 'xon/xoff',
+        // The same clamps the panel clamps through, so a stored value outside the range reads on
+        // screen as the value the write loop will actually use.
+        chunkBytes: clampTxChunkBytes(Number(p.serial.chunkBytes)),
+        chunkPauseMs: clampTxChunkPauseMs(Number(p.serial.chunkPauseMs)),
+        ixany: p.serial.ixany ?? true,
+      }
+      : p.serial,
   }))
 
   // Through `unknown`: `merged` is the shape a v5 or older install stored, which is AppConfig plus

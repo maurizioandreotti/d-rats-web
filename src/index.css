@@ -93,6 +93,12 @@ button {
   padding: 8px 0;
 }
 
+.info-heading {
+  font-weight: 600;
+  color: var(--text-h);
+  padding: 12px 16px 4px;
+}
+
 .info-row {
   display: flex;
   gap: 12px;

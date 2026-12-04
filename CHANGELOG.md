@@ -14,6 +14,7 @@ All notable changes to **D-RATS Web** are documented here. The format is based o
 * `utils/format.ts`: `formatTime(ts, showUtc)` used by EventLog, ChatPanel, PingPanel, StationsList and SnifferPanel; `displayName(callsign, myName)`.
 * Attribution for where the protocol comes from (#21): a "Lineage and credit" section in `README.md`, a "Protocol lineage" row in the Info panel (`src/components/InfoPanel.tsx`), and one line in `CONTRIBUTING.md` stating that the credit lives there rather than in file headers. Attribution, not a copyright claim: no file, snippet or comment here comes from the reference source.
 * The transfer row carries the failure cause (#22): `FileTransferItem.cause` is written by the engine's failure callback and by the paths that catch an error (Local-pane Upload, Remote-pane Download), and the Files tab shows it under the row. A Stop by the operator is recorded as `stopped by the operator`, so a red row does not read as a link failure. The clause goes on the row, the full engine sentence in `title`.
+* Testing rule and tracker (#23): every feature gets its own test set at the same time as the feature (`AGENTS.md` → "Testing Rule"), and `docs/testing.md` now has a "Tests To Do" section listing the behaviours nothing asserts yet, so the gap list is readable instead of being a guess.
 
 ### Changed
 * `units` removed from `AppConfig`: nothing read it, and the reference uses it only for GPS distances, which no panel here displays. Persist version `6` drops it from a stored config and fills in the per-port flags and the engine defaults.

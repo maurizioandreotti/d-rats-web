@@ -33,6 +33,38 @@ All protocol layers are tested **in-memory** without serial/WebSocket:
 | `FileTransfer.test.tsx` | The transfer row carries its cause: the row shows the clause and keeps the engine's full sentence in `title`, and a Stop records `stopped by the operator` instead of reading as a peer that stopped answering | jsdom render of `FileTransfer` with stub engine refs, store seeded with one row |
 | `config-coverage.test.ts` | No config field is write-only: each one is read outside the type and the store, `SerialConfig` fields included (`nestedInterfaceFields()`); the migration clamps the engine values and drops `units` | Reads `src/types/index.ts` and walks `src/` for each field name |
 
+## Tests To Do
+
+Tracked here and in issue #23. These are behaviours the app relies on that nothing asserts yet, so a change to them can regress unnoticed. Move a row from this list to "What's Covered" in the same commit as the test.
+
+### Engine
+
+| Module | What a test has to pin down |
+|--------|-----------------------------|
+| `chat.ts` | message/ping/status wire format, and that a chat message carried inside a GPS-A wrapper is read as chat rather than as unparsed GPS traffic |
+| `control.ts` | new-session request/ack shapes, end-of-session frame, the peer's id mapping on the control channel |
+| `callsign.ts` | the shape a corrupted/garbled station name fails (checksum-mismatched frames), so a bad name never reaches station tracking |
+| `serial.ts` | XON/XOFF filtering, IXANY releasing the XOFF state while the byte is still delivered as data, the read loop handing bytes to the transport |
+| `transport-manager.ts` | multi-port management, the warm-up frame at connect, flags and gate options reaching a transport that is already connected |
+| `authenticated-transport.ts` | authentication handshake, status transitions, the `ERROR:` frame meaning "bridge reached, target not" |
+| `local-files.ts` | peer-supplied names rejected (slash, lone dot), name conflict not overwritten, permission that has to be re-granted after a reload |
+| `crc.ts` / `yencode.ts` | asserted only through `reference-vectors.test.ts`; an own file for the escape/banned-byte edge cases |
+| `index.ts` | the composition root: which engine gets which store |
+
+### Stores
+
+No test file for: `auth-store`, `chat-store`, `config-store` (only the coverage test), `event-store`, `file-store`, `local-files-store`, `ping-store`, `port-store`, `ratflector-store`, `rpc-store`, `station-store`. The tests should cover the decisions each store makes — gates, defaults, clamps, what survives a reload — not only the setters.
+
+### Components
+
+No test file for: `AuthPanel`, `ChatPanel`, `ConfigPanel`, `EventLog`, `InfoPanel`, `Layout`, `MapPanel`, `PingPanel`, `RatflectorPanel`, `SerialConnect`, `SharedFiles`, `SnifferPanel`, `WikiPanel`. The exported `isInternalHref()` in `WikiPanel.tsx` is the one pure function there and is worth a test on its own: it is what decides whether a wiki link renders in-app (offline) or opens GitHub.
+
+The pattern that works is the one in `FileTransfer.test.tsx`: seed a store, render, assert the text the operator reads.
+
+### Hooks
+
+`hooks/useDratsEngine.ts` has no test: it is the wiring between engine and stores, so a callback that is not connected to the right store is invisible until a field test.
+
 ## Writing New Tests
 
 Place `*.test.ts` next to the module under `src/` (Vitest `include: ['src/**/*.{test,spec}.{ts,tsx}']`). Prefer in-memory wiring over mocks:

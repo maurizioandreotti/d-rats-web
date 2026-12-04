@@ -81,6 +81,17 @@ npm run format:check # Prettier check
 npm run typecheck  # tsc --noEmit
 ```
 
+## Testing Rule
+
+**Every feature ships with its own test set, written at the same time as the feature.** A feature with no test is a behaviour nothing pins down: the next change can break it and no gate notices. The test has to assert what the feature *does*, not restate how it is written — it must fail when the behaviour changes.
+
+- **Engine**: test what a real peer depends on — wire format, state machine, timeout and retry timings, gates. In-memory, no serial or radio.
+- **Stores**: test the decisions (gates, defaults, clamps, what survives a reload), not only the reads and writes.
+- **Components**: test the line the operator reads for a given state, with `// @vitest-environment jsdom`. `src/components/FileTransfer.test.tsx` is the model: it asserts the text on the row.
+- A field failure that was diagnosed by reasoning alone gets a test that reproduces the shape of it (see `file-transfer.test.ts` and `tx-pacing.test.ts`).
+- The gap list lives in `docs/testing.md` → "Tests To Do". When a gap is closed, its row moves from that list to "What's Covered" **in the same commit as the test**, so the list stays the tracker rather than a snapshot.
+- `npm run test` must be green before an upload to innwww.
+
 ## Deploy su innwww
 Lo script di deploy vive **fuori dal repo** in `/Users/maurizio/Documents/lavoro/sito innovation engineering/deploy_d_rat.py` (non nel gitignore perché non è nel repo). Lo spazio nel path richiede le virgolette:
 

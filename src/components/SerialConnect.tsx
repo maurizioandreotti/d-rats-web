@@ -6,6 +6,9 @@ import type { FlowControlMode, PortConfig } from '../types'
 import {
   DEFAULT_TX_CHUNK_BYTES,
   DEFAULT_TX_CHUNK_PAUSE_MS,
+  DEFAULT_TX_AIR_BITS_PER_SEC,
+  MAX_TX_AIR_BITS_PER_SEC,
+  clampTxAirBitsPerSec,
   clampTxChunkBytes,
   clampTxChunkPauseMs,
   txPacingFromConfig,
@@ -143,6 +146,7 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
         flowControl: 'xon/xoff',
         chunkBytes: DEFAULT_TX_CHUNK_BYTES,
         chunkPauseMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+        airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC,
         ixany: true,
       }
     } else {
@@ -262,10 +266,31 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
                     />
                     ms
                   </label>
+                  <label title="Assumed rate of the radio's data channel, in bit/s. 0 means no air part and the wait is the serial drain alone">
+                    Air
+                    <input
+                      type="number"
+                      min={0}
+                      max={MAX_TX_AIR_BITS_PER_SEC}
+                      value={port.serial.airBitsPerSec}
+                      onChange={(e) =>
+                        updatePort(i, {
+                          serial: {
+                            ...port.serial!,
+                            airBitsPerSec: clampTxAirBitsPerSec(Number(e.target.value)),
+                          },
+                        })
+                      }
+                    />
+                    bit/s
+                  </label>
                   {pacing && (
                     <span className="port-flag-readout">
-                      {pacing.totalMs} ms between writes ({pacing.totalMs - pacing.pauseMs} ms to carry{' '}
-                      {pacing.chunkBytes} B + {pacing.pauseMs} ms pause)
+                      {pacing.totalMs} ms between writes: {pacing.airMs >= pacing.drainMs
+                        ? `${pacing.airMs} ms is the air time for ${pacing.chunkBytes} B at ${pacing.airBitsPerSec} bit/s, more than the ${pacing.drainMs} ms the port itself needs`
+                        : `${pacing.drainMs} ms is what this port's framing needs for ${pacing.chunkBytes} B, more than the ${pacing.airMs} ms of air time`}
+                      {' + '}
+                      {pacing.pauseMs} ms pause
                     </span>
                   )}
                 </div>
@@ -319,13 +344,17 @@ export function SerialConnect({ onConnect, onDisconnect }: SerialConnectProps) {
         does not frame was always shown in chat: now it is shown only for a port with the box ticked.
       </p>
       <p className="help-text">
-        Chunk and Pause are the write side. The app hands the driver a small piece, then waits for the
-        link to have carried it before the next piece: the wait is the drain time for this port's framing
-        plus the pause configured on top. A write resolving is not the radio having sent the bytes — the
-        browser accepts them immediately — so without this wait the loop runs far ahead of the link, which
-        is what the ~0.5 KB upload failure in issue #18 looks like from the sender's side. The drain part
-        is computed per port from its baud rate and framing, so the number shown here is what the loop
-        sleeps, not what was typed.
+        Chunk, Air and Pause are the write side. The app hands the driver a small piece, then waits for the
+        slower of the two links to have carried it before the next piece: the time the serial port needs for
+        that piece at its framing, and the time the radio's data channel needs for the same piece at the
+        assumed air rate — then the configured pause on top. A write resolving is not the radio having sent
+        the bytes, the browser accepts them immediately, so without this wait the loop runs far ahead of the
+        link, which is what the ~0.5 KB upload failure in issue #18 looks like from the sender's side. The
+        field captures say which part binds: at 8 bytes on a 9600 port the radio answered with an XOFF after
+        almost every piece, so the port was delivering them far faster than the air could carry them. The air
+        rate is an assumption rather than a measurement — the app cannot see the TDAT framing, only the flow
+        bytes the radio sends back — so it is configurable, and 0 turns that part off for a link with no data
+        channel. The number shown on each row is what the loop sleeps, not what was typed.
       </p>
       <p className="help-text">
         The app never asserts PTT itself. DTR/RTS are set once when the port opens and stay asserted, as

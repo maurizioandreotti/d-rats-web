@@ -223,6 +223,7 @@ export class TransportManager {
         // the Files tab reports.
         chunkBytes: flags.pacing.chunkBytes,
         chunkPauseMs: flags.pacing.pauseMs,
+        airBitsPerSec: flags.pacing.airBitsPerSec,
         ixany: flags.ixany,
       })
 

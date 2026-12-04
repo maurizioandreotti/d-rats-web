@@ -145,6 +145,17 @@ Raw frame: struct.pack("!BHBBHH8s8s", magic, seq, session, type, checksum, lengt
   connected ports without a reconnect (`TransportManager.applyTransmitGateOptions()`), and the Files
   tab shows the values in use. The gate is not applied to ratflector ports: a TCP bridge has no
   key-up.
+- Between chunks the write loop waits for the **slower** of the two links, not for the serial port alone:
+  `max(serial drain for the chunk at its framing, air time for the same bytes at the configured data-channel
+  rate) + the configured pause`. The baud rate only says how fast the PC hands bytes to the driver; the radio
+  puts them on the air at its own rate, so for 8 bytes the drain is 8 ms at 9600 while the air needs ~53 ms
+  at 1200 bit/s. The 2026-12-04 capture is the evidence for the rule: with the pause at 0 the chunks went out
+  ~9 ms apart and the radio answered with XOFF after almost every piece (XOFF→XON median 596 ms), and nothing
+  reached the peer after the control-channel ack — whereas in the 19 ms-gap run the peer answered the REQACKs.
+  `airBitsPerSec` is a configured assumption, not a measurement (the app cannot see the TDAT framing, only the
+  flow bytes the radio sends back), clamped 0..128000; 0 turns the air part off, and the air part applies to
+  serial ports only. `src/engine/tx-pacing.ts` pins it, including that the air part still binds on a 115200
+  port, and `tx-pacing.test.ts` measures the gaps between writes rather than the reported number.
 - A binary span closed by an `[EOB]` with no `[SOB]` can never become a frame — the reference's
   `unpack()` refuses it too ("Block has no header/trailer") — so `transport.ts` reports it as
   `lost-marker` and drops it instead of keeping it as frame data in progress. The text paths only

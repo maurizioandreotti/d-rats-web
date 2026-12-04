@@ -2,8 +2,11 @@ import type { FlowControlMode } from '../types'
 import {
   DEFAULT_TX_CHUNK_BYTES,
   DEFAULT_TX_CHUNK_PAUSE_MS,
+  DEFAULT_TX_AIR_BITS_PER_SEC,
   bitsPerByte,
+  chunkAirMs,
   chunkDrainMs,
+  clampTxAirBitsPerSec,
   clampTxChunkBytes,
   clampTxChunkPauseMs,
   type TxPacingOptions,
@@ -58,6 +61,10 @@ export interface RadioSerialConfig {
   flowControl: FlowControlMode
   chunkBytes: number
   chunkPauseMs: number
+  // Assumed rate of the radio's data channel. A serial port can only hand bytes to the driver at the
+  // baud rate; the radio carries them on the air at its own rate, and the wait between chunks has to be
+  // built from the slower of the two. 0 = no air part.
+  airBitsPerSec: number
   ixany: boolean
 }
 
@@ -143,9 +150,10 @@ export class RadioSerial {
   private ixany = true
   private chunkBytes = DEFAULT_TX_CHUNK_BYTES
   private chunkPauseMs = DEFAULT_TX_CHUNK_PAUSE_MS
+  private airBitsPerSec = DEFAULT_TX_AIR_BITS_PER_SEC
   // The framing the drain estimate is computed from is fixed by `open()`, so it is captured at
   // connect. The pacing numbers sitting on top of it can change without a reconnect.
-  private framing = { baudRate: 9600, bitsPerByte: 10 }
+  private framing = { baudRate: 9600, bitsPerByte: 10, airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC }
   private readLoopActive = false
   private closed = false
   private disconnectNotified = false
@@ -182,15 +190,34 @@ export class RadioSerial {
   }
 
   // The numbers the write loop will use for this port, as clamped by the same functions the Config
-  // panel clamps through — so the pause shown in the Files tab is the pause the loop sleeps.
+  // panel clamps through — so the wait shown in the Files tab is the wait the loop sleeps.
   setTxPacing(options: TxPacingOptions): void {
     this.chunkBytes = clampTxChunkBytes(options.chunkBytes)
     this.chunkPauseMs = clampTxChunkPauseMs(options.pauseMs)
+    this.airBitsPerSec = clampTxAirBitsPerSec(options.airBitsPerSec)
   }
 
   get txPacing(): TxPacingOptions {
-    const drainMs = chunkDrainMs(this.framing.baudRate, this.framing.bitsPerByte, this.chunkBytes)
-    return { chunkBytes: this.chunkBytes, pauseMs: this.chunkPauseMs, totalMs: drainMs + this.chunkPauseMs }
+    return {
+      chunkBytes: this.chunkBytes,
+      pauseMs: this.chunkPauseMs,
+      airBitsPerSec: this.airBitsPerSec,
+      drainMs: chunkDrainMs(this.framing.baudRate, this.framing.bitsPerByte, this.chunkBytes),
+      airMs: chunkAirMs(this.airBitsPerSec, this.chunkBytes),
+      totalMs: this.waitMs(),
+    }
+  }
+
+  // The slower of the two physical parts, plus the configured pause. This is the number the write loop
+  // sleeps, and the same number the panels report, so a row on screen and a gap on the wire are the
+  // same gap.
+  private waitMs(): number {
+    return (
+      Math.max(
+        chunkDrainMs(this.framing.baudRate, this.framing.bitsPerByte, this.chunkBytes),
+        chunkAirMs(this.airBitsPerSec, this.chunkBytes),
+      ) + this.chunkPauseMs
+    )
   }
 
   setOnData(cb: (data: Uint8Array) => void): void {
@@ -221,7 +248,11 @@ export class RadioSerial {
     this.disconnectNotified = false
     this.flowMode = config.flowControl
     this.ixany = config.ixany
-    this.framing = { baudRate: config.baudRate, bitsPerByte: bitsPerByte(config) }
+    this.framing = {
+      baudRate: config.baudRate,
+      bitsPerByte: bitsPerByte(config),
+      airBitsPerSec: clampTxAirBitsPerSec(config.airBitsPerSec),
+    }
     this.chunkBytes = clampTxChunkBytes(config.chunkBytes)
     this.chunkPauseMs = clampTxChunkPauseMs(config.chunkPauseMs)
     this.xonState = true
@@ -324,10 +355,11 @@ export class RadioSerial {
 
     console.log('[RadioSerial] send() called with', data.length, 'bytes')
     const chunk = this.chunkBytes
-    // Drain time for the configured framing plus the configured pause. `write()` resolves when the
+    // The slower of the two physical parts plus the configured pause. `write()` resolves when the
     // browser has accepted the bytes, so this wait is the only thing that keeps the loop from running
-    // ahead of the radio.
-    const waitMs = chunkDrainMs(this.framing.baudRate, this.framing.bitsPerByte, chunk) + this.chunkPauseMs
+    // ahead of the radio. It is counted from the write rather than from when the driver actually took
+    // the bytes, so the gap on the wire is at least this long — never shorter.
+    const waitMs = this.waitMs()
     // One XOFF budget for the whole frame, not per chunk. Per-chunk it was
     // xoffTimeoutMs *times the chunk count* — a 1KB frame could sit here for
     // half an hour — and since send() now queues, that stalls every other

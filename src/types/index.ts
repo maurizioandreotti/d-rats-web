@@ -129,11 +129,15 @@ export interface SerialConfig {
   parity: 'none' | 'even' | 'odd'
   flowControl: FlowControlMode
   // Write-loop pacing, consumed by `RadioSerial.sendNow()` through `txPacingFromConfig()`: the loop
-  // sleeps the drain time for this framing plus this pause between chunks. `writer.write()` resolves
-  // when the browser has accepted the bytes, not when the radio has carried them, so without a wait
-  // the loop runs far ahead of the link.
+  // sleeps the slower of the two physical parts (serial drain, air time) plus this pause between
+  // chunks. `writer.write()` resolves when the browser has accepted the bytes, not when the radio has
+  // carried them, so without a wait the loop runs far ahead of the link.
   chunkBytes: number
   chunkPauseMs: number
+  // Assumed rate of the radio's data channel, in bit/s. The serial baud rate only says how fast the PC
+  // can hand bytes to the driver; the radio puts them on the air at its own rate, and the wait has to be
+  // built from the slower of the two. 0 means no air part — the serial drain alone.
+  airBitsPerSec: number
   // IXANY: any character resumes after an XOFF. The reference has it on by default, which is why a
   // peer that says XOFF once and then keeps sending data is not stuck for the whole XOFF budget.
   ixany: boolean

@@ -3,7 +3,7 @@ import { portFlags, currentPortFlags } from './port-flags'
 import { Transport } from './transport'
 import { applyFlowControl, XON, XOFF } from './serial'
 import { TransportManager } from './transport-manager'
-import { DEFAULT_TX_CHUNK_BYTES, DEFAULT_TX_CHUNK_PAUSE_MS, txPacingFromConfig } from './tx-pacing'
+import { DEFAULT_TX_CHUNK_BYTES, DEFAULT_TX_CHUNK_PAUSE_MS, DEFAULT_TX_AIR_BITS_PER_SEC, txPacingFromConfig } from './tx-pacing'
 import { useConfigStore } from '../store/config-store'
 import type { AppConfig, FlowControlMode, PortConfig } from '../types'
 import type { RadioSerial } from './serial'
@@ -27,6 +27,7 @@ function serialPort(over: Partial<PortConfig> = {}): PortConfig {
       flowControl: 'xon/xoff',
       chunkBytes: DEFAULT_TX_CHUNK_BYTES,
       chunkPauseMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+      airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC,
       ixany: true,
     },
   }
@@ -44,7 +45,14 @@ function makeFakeSerial(name: string) {
   let portName = name
   let mode: FlowControlMode = 'xon/xoff'
   let ixany = true
-  let pacing: TxPacingOptions = { chunkBytes: DEFAULT_TX_CHUNK_BYTES, pauseMs: DEFAULT_TX_CHUNK_PAUSE_MS, totalMs: DEFAULT_TX_CHUNK_PAUSE_MS }
+  let pacing: TxPacingOptions = {
+    chunkBytes: DEFAULT_TX_CHUNK_BYTES,
+    pauseMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+    airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC,
+    drainMs: 0,
+    airMs: 0,
+    totalMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+  }
   const fake = {
     addDataCallback: (cb: (data: Uint8Array) => void) => {
       handler = cb
@@ -59,9 +67,9 @@ function makeFakeSerial(name: string) {
       ixany = on
     },
     setTxPacing: (p: TxPacingOptions) => {
-      // The fake has no framing, so the reported total is the pause alone — which is what a port with
-      // nothing to compute a drain from would report.
-      pacing = { ...p, totalMs: p.pauseMs }
+      // The fake has no framing of its own, so it reports back what the manager resolved for it — which
+      // is the same shape the real port reports, and the same number the panels show.
+      pacing = { ...p }
     },
     get name() {
       return portName
@@ -101,9 +109,10 @@ describe('portFlags', () => {
       raw: true,
       flowControl: 'none',
       ixany: true,
-      // 8 bytes at 9600 8N1 is 8 ms of air time, plus the configured pause. The object reported is the
-      // wait the loop sleeps, so the number on screen and the number on the wire are the same number.
-      pacing: { chunkBytes: 8, pauseMs: 10, totalMs: 18 },
+      // 8 bytes is 8 ms of serial drain and 53 ms of air time at the assumed data-channel rate, and the
+      // object reported is the wait the loop sleeps — the slower of the two — so the number on screen and
+      // the number on the wire are the same number.
+      pacing: { chunkBytes: 8, pauseMs: 10, airBitsPerSec: 1200, drainMs: 8, airMs: 53, totalMs: 63 },
     })
   })
 
@@ -247,16 +256,33 @@ describe('flags reach a port that is already connected', () => {
     type Readable = { ixanyEnabled: boolean; txPacing: TxPacingOptions }
     const read = () => fake as unknown as Readable
     expect(read().ixanyEnabled).toBe(true)
-    expect(read().txPacing).toEqual({ chunkBytes: 8, pauseMs: 10, totalMs: 10 })
+    // The object the manager pushes is the resolved one: the pacing numbers come from the config row,
+    // and the two physical parts are computed from that row's framing, so the reported total is the wait
+    // the loop sleeps rather than the sum of the two numbers typed. At the default framing the air part
+    // (53 ms for 8 bytes at 1200 bit/s) is what decides it, not the 8 ms serial drain.
+    expect(read().txPacing).toEqual({
+      chunkBytes: 8,
+      pauseMs: 10,
+      airBitsPerSec: 1200,
+      drainMs: 8,
+      airMs: 53,
+      totalMs: 63,
+    })
 
     useConfigStore.getState().updatePort(0, {
       serial: { ...serialPort().serial!, chunkBytes: 4, chunkPauseMs: 30, ixany: false },
     })
     mgr.applyPortFlags()
 
-    // The fake reports no drain because it has no framing; the values pushed are the ones the panel
-    // holds, clamped the way the engine clamps them.
+    // The values pushed are the ones the panel holds, clamped the way the engine clamps them.
     expect(read().ixanyEnabled).toBe(false)
-    expect(read().txPacing).toEqual({ chunkBytes: 4, pauseMs: 30, totalMs: 30 })
+    expect(read().txPacing).toEqual({
+      chunkBytes: 4,
+      pauseMs: 30,
+      airBitsPerSec: 1200,
+      drainMs: 4,
+      airMs: 27,
+      totalMs: 57,
+    })
   })
 })

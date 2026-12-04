@@ -20,6 +20,8 @@ import {
 import {
   DEFAULT_TX_CHUNK_BYTES,
   DEFAULT_TX_CHUNK_PAUSE_MS,
+  DEFAULT_TX_AIR_BITS_PER_SEC,
+  clampTxAirBitsPerSec,
   clampTxChunkBytes,
   clampTxChunkPauseMs,
 } from '../engine/tx-pacing'
@@ -58,6 +60,7 @@ const DEFAULT_CONFIG: AppConfig = {
         flowControl: 'xon/xoff',
         chunkBytes: DEFAULT_TX_CHUNK_BYTES,
         chunkPauseMs: DEFAULT_TX_CHUNK_PAUSE_MS,
+        airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC,
         ixany: true,
       },
     },
@@ -121,9 +124,11 @@ export function migrateConfig(persisted: unknown): { config: AppConfig } {
         ...p.serial,
         flowControl: p.serial.flowControl ?? 'xon/xoff',
         // The same clamps the panel clamps through, so a stored value outside the range reads on
-        // screen as the value the write loop will actually use.
+        // screen as the value the write loop will actually use. An older install that never stored
+        // the air rate gets the default rather than NaN, which would make the wait 0.
         chunkBytes: clampTxChunkBytes(Number(p.serial.chunkBytes)),
         chunkPauseMs: clampTxChunkPauseMs(Number(p.serial.chunkPauseMs)),
+        airBitsPerSec: clampTxAirBitsPerSec(Number(p.serial.airBitsPerSec)),
         ixany: p.serial.ixany ?? true,
       }
       : p.serial,

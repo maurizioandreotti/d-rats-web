@@ -5,6 +5,7 @@ import { gateOptionsFromConfig } from '../engine/transmit-gate'
 import { portFlags } from '../engine/port-flags'
 import { DEFAULT_FILE_BLOCK_SIZE, DEFAULT_PIPELINE_BLOCKS } from '../engine/file'
 import { DEFAULT_FORCE_DELAY_SECONDS, DEFAULT_WARMUP_LENGTH_BYTES } from '../engine/transmit-gate'
+import { DEFAULT_TX_AIR_BITS_PER_SEC } from '../engine/tx-pacing'
 import type { AppConfig } from '../types'
 
 // The rule this test protects: a field in AppConfig must be read by something other than the panel
@@ -145,6 +146,7 @@ describe('config → engine values', () => {
         flowControl: 'none' as const,
         chunkBytes: 200,
         chunkPauseMs: 150,
+        airBitsPerSec: 999999,
         ixany: true,
       },
     }
@@ -153,11 +155,50 @@ describe('config → engine values', () => {
       raw: false,
       flowControl: 'none',
       ixany: true,
-      // Outside the panel's ranges, so what the write loop uses is the clamped pair — the same rule as
+      // Outside the panel's ranges, so what the write loop uses is the clamped trio — the same rule as
       // the block size: the number the operator can read on screen is the number the engine acts on.
-      // 64 bytes at 9600 8N1 is 67 ms of air time, so the reported total is the wait, not the sum of
-      // the two numbers typed.
-      pacing: { chunkBytes: 64, pauseMs: 100, totalMs: 167 },
+      // At 128000 bit/s the air part (4 ms for 64 bytes) is shorter than the serial drain (67 ms for the
+      // same 64 bytes at 9600 8N1), so here the drain is the part that binds.
+      pacing: { chunkBytes: 64, pauseMs: 100, airBitsPerSec: 128000, drainMs: 67, airMs: 4, totalMs: 167 },
     })
+  })
+
+  it('the assumed air rate is what decides the wait when the serial part is faster than it', () => {
+    // The same port row at the panel's default rate: 64 bytes is 67 ms of serial drain but 427 ms of air,
+    // so the wait the engine acts on is the air one. This is the decision the field captures point at —
+    // the PC was writing a piece every few ms while the data channel needed a hundred times that.
+    const row = {
+      enabled: true,
+      type: 'serial' as const,
+      settings: '9600',
+      sniff: false,
+      raw: false,
+      name: 'Radio',
+      serial: {
+        baudRate: 9600,
+        dataBits: 8,
+        stopBits: 1,
+        parity: 'none' as const,
+        flowControl: 'none' as const,
+        chunkBytes: 64,
+        chunkPauseMs: 0,
+        airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC,
+        ixany: true,
+      },
+    }
+    expect(portFlags({ ...base, ports: [row] }, 'Radio').pacing).toEqual({
+      chunkBytes: 64,
+      pauseMs: 0,
+      airBitsPerSec: DEFAULT_TX_AIR_BITS_PER_SEC,
+      drainMs: 67,
+      airMs: 427,
+      totalMs: 427,
+    })
+
+    // A stored row from an install that never had the field: the default, not 0. As 0 it would mean no
+    // air part at all, and the wait would fall back to the serial drain, which is the behaviour that let
+    // the loop run ahead of the radio.
+    const stale = { ...row, serial: { ...row.serial, airBitsPerSec: undefined as unknown as number } }
+    expect(portFlags({ ...base, ports: [stale] }, 'Radio').pacing.airBitsPerSec).toBe(DEFAULT_TX_AIR_BITS_PER_SEC)
   })
 })

@@ -23,7 +23,8 @@ export interface PortFlags {
 //   flowControl — whether 0x11/0x13 in the incoming stream are flow bytes or data;
 //   ixany       — whether any character received while in XOFF state releases that state;
 //   pacing      — how many bytes the write loop hands to the driver at a time, and how long it waits
-//                 for the link to carry them before the next piece.
+//                 for the slower of the two links (the serial port's framing, the radio's data channel)
+//                 to carry that piece before writing the next one.
 //
 // Reading them through the store (not through a config object captured at connect) is what makes a
 // change take effect on a port that is already connected.

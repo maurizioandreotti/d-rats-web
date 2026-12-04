@@ -62,9 +62,9 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
   const setPort = useRpcStore((s) => s.setSelectedPort)
 
   // The write pacing is per port, so this line names the port it describes (the same selector the two
-  // panes use). Shown as the clamped values plus the drain time, because the wait the loop sleeps is
-  // what decides whether a block is fully on the air before the next one is written. It has to read the
-  // selected port, so it comes after the rpc-store reads above.
+  // panes use). Shown as the clamped values plus both physical parts, because the wait the loop sleeps is
+  // the slower of them and that is what decides whether a block is fully on the air before the next piece
+  // is written. It has to read the selected port, so it comes after the rpc-store reads above.
   const pacingPort = config.ports.find((p) => p.name === port && p.type === 'serial')
     ?? config.ports.find((p) => p.type === 'serial')
   const pacing = pacingPort?.serial ? txPacingFromConfig(pacingPort.serial) : null
@@ -165,10 +165,15 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
         {pacing && (
           <p className="help-text">
             Write pacing for {pacingPort!.name}: {pacing.chunkBytes} bytes per write, then {pacing.totalMs} ms
-            ({pacing.totalMs - pacing.pauseMs} ms for the link to carry that at {framingText}, plus the{' '}
-            {pacing.pauseMs} ms pause). This is the part that decides whether a whole block is on the air
-            before the next one is written. Serial ports only — a ratflector port has no framing to
-            compute a drain time from, so for it only the configured pause applies.
+            — the slower of the two links for that piece, plus the {pacing.pauseMs} ms pause. Serial part{' '}
+            {pacing.drainMs} ms at {framingText}; air part {pacing.airMs} ms at {pacing.airBitsPerSec} bit/s,
+            which is {pacing.airMs >= pacing.drainMs ? 'the part that binds here' : 'not enough to bind here'}.
+            A write resolving is the browser having accepted the bytes, not the radio having carried them, so
+            this wait is what decides whether a whole block is on the air before the next one is written. The
+            air rate is an assumption: the app cannot see the TDAT framing, only the XON/XOFF the radio sends
+            back, so the number is configurable and 0 turns that part off. Serial ports only — a ratflector
+            port has no framing to compute a drain time from and no data channel, so for it only the
+            configured pause applies.
           </p>
         )}
 

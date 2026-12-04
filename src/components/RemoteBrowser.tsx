@@ -179,11 +179,38 @@ export function RemoteBrowser({
       // A delete that never answers is a rejection, not a `result`, so without this the pane showed
       // nothing at all after 30 s and the only trace was the console — which is exactly what
       // "the Delete button does nothing" looks like from the UI. Same shape as handleDownload.
+      const cause = errorText(err)
       useEventStore.getState().addEvent({
         time: Date.now(),
-        text: `[RPC] Delete "${selectedFile}" on ${station} failed: ${err instanceof Error ? err.message : String(err)}`,
+        text: `[RPC] Delete "${selectedFile}" on ${station} failed: ${cause}`,
         type: 'error',
       })
+
+      // The absence of an answer is not a refusal: the peer may have deleted the file and simply not
+      // replied, so the listing on screen is not known to be true. Asking the peer again is the only way
+      // to find out, and when that also fails the line has to say the listing may be stale rather than
+      // leave the file on screen as if the peer had refused.
+      try {
+        const files = await rpcRef.current.listFiles(station, port || undefined)
+        setConnected(station, files)
+        const stillThere = files.some((f) => f.name === selectedFile)
+        if (!stillThere) setSelectedFile(null)
+        useEventStore.getState().addEvent({
+          time: Date.now(),
+          text: stillThere
+            ? `[RPC] Listing for ${station} refreshed after the unanswered delete: "${selectedFile}" is still there, so the peer did not delete it`
+            : `[RPC] Listing for ${station} refreshed after the unanswered delete: "${selectedFile}" is gone, so the peer deleted it without answering`,
+          type: 'frame',
+        })
+      } catch (refreshErr) {
+        useEventStore.getState().addEvent({
+          time: Date.now(),
+          text:
+            `[RPC] Listing for ${station} could not be refreshed after the unanswered delete (${errorText(refreshErr)}), ` +
+            `so "${selectedFile}" may already be gone from the peer`,
+          type: 'error',
+        })
+      }
     } finally {
       setBusy(null)
     }

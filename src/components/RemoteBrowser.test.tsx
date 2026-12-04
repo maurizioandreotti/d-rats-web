@@ -87,11 +87,65 @@ describe('RemoteBrowser delete', () => {
     fireEvent.click(screen.getByText('Delete'))
     await vi.waitFor(() => {
       const events = useEventStore.getState().events
-      expect(events).toHaveLength(1)
+      expect(events.length).toBeGreaterThan(0)
       expect(events[0]!.text).toContain('timed out after 30s')
       expect(events[0]!.type).toBe('error')
     })
     expect(useEventStore.getState().events[0]!.text).toContain('Delete "old.log" on IW2HJT failed')
+  })
+
+  it('refreshes the listing after an unanswered delete, because the peer may have deleted the file anyway', async () => {
+    // A timeout is not a refusal: the file can be gone from the peer's disk while the answer never came,
+    // so the pane keeping the row is not a fact. The test asserts the pane asks again and reports which
+    // way the answer came out, and that the file row on screen follows the refreshed listing.
+    deleteFile.mockRejectedValue(new Error('RPC RPCDeleteFileJob to IW2HJT timed out after 30s'))
+    listFiles.mockResolvedValue([{ name: 'left.log', info: '2 B (2026-12-03 09:01:00)' }])
+    selectFile('old.log')
+    fireEvent.click(screen.getByText('Delete'))
+
+    await vi.waitFor(() => {
+      const events = useEventStore.getState().events
+      expect(events).toHaveLength(2)
+      expect(events[1]!.text).toContain('"old.log" is gone, so the peer deleted it without answering')
+    })
+    expect(useRpcStore.getState().listings['IW2HJT']!.files.map((f) => f.name)).toEqual(['left.log'])
+    expect(screen.queryByText('old.log')).toBeNull()
+  })
+
+  it('says the peer did not delete it when the refreshed listing still has the file', async () => {
+    // The other outcome of the same question: the listing comes back with the file, so the delete did not
+    // happen. The row stays, and the line says which of the two it is rather than leaving the operator to
+    // guess from a red event.
+    deleteFile.mockRejectedValue(new Error('RPC RPCDeleteFileJob to IW2HJT timed out after 30s'))
+    listFiles.mockResolvedValue([{ name: 'old.log', info: '1 B (2026-12-03 09:00:00)' }])
+    selectFile('old.log')
+    fireEvent.click(screen.getByText('Delete'))
+
+    await vi.waitFor(() => {
+      const events = useEventStore.getState().events
+      expect(events).toHaveLength(2)
+      expect(events[1]!.text).toContain('"old.log" is still there, so the peer did not delete it')
+    })
+    expect(screen.getByText('old.log')).not.toBeNull()
+  })
+
+  it('names the listing as possibly stale when the refresh itself cannot answer', async () => {
+    // The case where asking again also fails: the pane still shows the file, so the line has to say the
+    // listing is not known to be true. Without this the pane reads as "the file is there", which is the
+    // opposite of what is actually known.
+    deleteFile.mockRejectedValue(new Error('RPC RPCDeleteFileJob to IW2HJT timed out after 30s'))
+    listFiles.mockRejectedValue(new Error('RPC RPCFileListJob to IW2HJT timed out after 30s'))
+    selectFile('old.log')
+    fireEvent.click(screen.getByText('Delete'))
+
+    await vi.waitFor(() => {
+      const events = useEventStore.getState().events
+      expect(events).toHaveLength(2)
+      expect(events[1]!.text).toContain('could not be refreshed after the unanswered delete')
+      expect(events[1]!.text).toContain('may already be gone from the peer')
+      expect(events[1]!.type).toBe('error')
+    })
+    expect(useRpcStore.getState().listings['IW2HJT']!.files.map((f) => f.name)).toEqual(['old.log'])
   })
 
   it('shows the peer refusal exactly as the peer worded it', async () => {

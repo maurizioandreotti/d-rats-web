@@ -98,7 +98,9 @@ Real radios and ratflectors are not emulated in unit tests:
 * **Ratflector**: run `ratflector-bridge.py --port 9001`, configure a second port as `ratflector` type pointing at `ws://localhost:9001` (on WSL2 use `ws://<VM-IP>:9001` at `src/engine/ratflector.ts:40`), verify `onStatus` `connecting→connected`.
 * **File transfer to Python peer**: not yet verified (`AGENTS.md:132` — self-to-self is covered, real-peer interop is pending).
 
-## CI Suggestions (`.github/workflows/ci.yml`)
+## CI (`.github/workflows/ci.yml`)
+
+Live since #23. It runs the same gates the deploy rule requires:
 
 ```yaml
 name: ci
@@ -113,8 +115,13 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run test
+      - run: npm run lint
       - run: npm run build
 ```
+
+`lint` is in the run because the gate is clean (0 errors); the remaining 5 warnings are `react-hooks/exhaustive-deps` and one unused var, which do not fail the job. Component tests need `jsdom`, which `npm ci` installs from devDependencies.
+
+This is what makes the "Tests To Do" list above mean something: without a run on every push, a regression only shows up when somebody remembers to launch the tests by hand.
 
 ## Coverage
 

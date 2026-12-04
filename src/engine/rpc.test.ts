@@ -377,8 +377,12 @@ describe('RPC file list + pull end-to-end', () => {
       makeFileProvider([{ name: 'test.txt', info: '1 B', data: new Uint8Array([1]) }]),
     )
     // Return the reference's success string instead of "OK"
-    const originalHandleJob = (stationB.rpc as any).handleJob.bind(stationB.rpc)
-    ;(stationB.rpc as any).handleJob = async (jobType: string, args: Record<string, string>, requester: string) => {
+    // `handleJob` is private, so the patch goes through a typed view of the engine rather than `any`:
+    // the shape below is what the test actually calls.
+    type HandleJob = (jobType: string, args: Record<string, string>, requester: string) => Promise<{ rc: string }>
+    const patched = stationB.rpc as unknown as { handleJob: HandleJob }
+    const originalHandleJob = patched.handleJob.bind(stationB.rpc)
+    patched.handleJob = async (jobType, args, requester) => {
       if (jobType === 'RPCDeleteFileJob') return { rc: 'File test.txt deleted' }
       return originalHandleJob(jobType, args, requester)
     }

@@ -14,9 +14,9 @@ npm run test:watch  # vitest watch mode
 npm run typecheck   # tsc -b (no emit) — required in CI
 ```
 
-## What's Covered (`src/engine/*.test.ts`)
+## What's Covered
 
-All protocol layers are tested **in-memory** without serial/WebSocket:
+All protocol layers are tested **in-memory** without serial/WebSocket; the component rows are jsdom renders:
 
 | Test file | What it proves | Pattern |
 |-----------|----------------|---------|
@@ -31,6 +31,9 @@ All protocol layers are tested **in-memory** without serial/WebSocket:
 | `sniffer-store.test.ts` | `addPacket` is gated by the port's `sniff` flag | Store + `currentPortFlags()` against the default config |
 | `format.test.ts` | `formatTime()` prints the clock `showUtc` asks for; `displayName()` falls back to the callsign; `errorText()` keeps the message a component caught; `shortCause()` keeps the clause the row shows | Pure functions |
 | `FileTransfer.test.tsx` | The transfer row carries its cause: the row shows the clause and keeps the engine's full sentence in `title`, and a Stop records `stopped by the operator` instead of reading as a peer that stopped answering | jsdom render of `FileTransfer` with stub engine refs, store seeded with one row |
+| `StationsList.test.tsx` | Ping All and Request All Pos reach **every** connected port and nothing reaches a disconnected one; both "nothing was written" and a send failure land in the event log; own callsign stays pinned at the top marked `(me)` | jsdom render with stub engine refs (`sendPing`/`outgoing`), stores seeded, port statuses set per case |
+| `RemoteBrowser.test.tsx` | The three outcomes of a remote delete read differently on screen: silence (timeout), a refusal worded by the peer, an accepted delete that refreshes the listing | jsdom render with a stub RPC engine |
+| `WikiPanel.test.tsx` | Which links resolve in-app and which open GitHub: only the operator pages are in the bundle, so a wiki link stays offline-readable while a developer link is a link out, and the panel says so | Pure `isInternalHref()` + jsdom render with `window.open` spied: click a developer nav button and a wiki link, assert which opened a tab and which changed the page |
 | `config-coverage.test.ts` | No config field is write-only: each one is read outside the type and the store, `SerialConfig` fields included (`nestedInterfaceFields()`); the migration clamps the engine values and drops `units` | Reads `src/types/index.ts` and walks `src/` for each field name |
 
 ## Tests To Do
@@ -57,7 +60,7 @@ No test file for: `auth-store`, `chat-store`, `config-store` (only the coverage 
 
 ### Components
 
-No test file for: `AuthPanel`, `ChatPanel`, `ConfigPanel`, `EventLog`, `InfoPanel`, `Layout`, `MapPanel`, `PingPanel`, `RatflectorPanel`, `SerialConnect`, `SharedFiles`, `SnifferPanel`, `WikiPanel`. The exported `isInternalHref()` in `WikiPanel.tsx` is the one pure function there and is worth a test on its own: it is what decides whether a wiki link renders in-app (offline) or opens GitHub.
+No test file for: `AuthPanel`, `ChatPanel`, `ConfigPanel`, `EventLog`, `InfoPanel`, `Layout`, `MapPanel`, `PingPanel`, `RatflectorPanel`, `SerialConnect`, `SharedFiles`, `SnifferPanel`. (`StationsList`, `RemoteBrowser` and `WikiPanel` have one.)
 
 The pattern that works is the one in `FileTransfer.test.tsx`: seed a store, render, assert the text the operator reads.
 

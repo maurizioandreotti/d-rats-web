@@ -994,7 +994,8 @@ All components are function components with no exported prop interfaces (props a
 | `EventLog` | `src/components/EventLog.tsx:1` | `useEventStore` |
 | `PingPanel` | `src/components/PingPanel.tsx:1` | `usePingStore` |
 | `RatflectorPanel` | `src/components/RatflectorPanel.tsx:1` | `useRatflectorStore`, ratflector connect UI |
-| `InfoPanel` / `WikiPanel` / `AuthPanel` | `src/components/InfoPanel.tsx:1` etc. | Static / markdown + `useAuthStore` |
+| `InfoPanel` / `AuthPanel` | `src/components/InfoPanel.tsx:1` etc. | Static / `useAuthStore` |
+| `WikiPanel` | `src/components/WikiPanel.tsx:1` | Renders the embedded operator pages (docs/wiki `?raw`); `isInternalHref()` decides whether a link resolves in-app or opens GitHub; developer pages are links only |
 
 ---
 

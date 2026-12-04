@@ -61,4 +61,4 @@ Map tiles you have already viewed are cached for 30 days, so previously-used map
 
 ## Developer documentation
 
-The complete, developer-level documentation is in the GitHub repository (linked from the [Wiki home](index.md)): Architecture, Protocols, API Reference, Development, Deployment and Testing.
+Not in the app: this page is the operator view, and it is the one that still reads offline. The developer-level documentation (with symbol references) lives in the GitHub repository as its own files — Architecture, Protocols, API Reference, Development, Deployment, Testing — linked from the [Wiki home](index.md). Those links open on GitHub, so they need network, and because the repo is private they only open in a GitHub session logged into the maintainer's account.

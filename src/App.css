@@ -1729,3 +1729,22 @@ ol li {
   color: var(--accent);
   font-weight: 600;
 }
+
+/* A developer-docs button leaves the app: it opens the file in the repo, so it has to look like a
+   link out rather than like the pages that render in-app. */
+.wiki-nav-btn.external {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.wiki-nav-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 4px 0;
+}
+
+.wiki-nav-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-basis: 100%;
+}

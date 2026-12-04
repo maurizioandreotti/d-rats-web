@@ -244,7 +244,7 @@ The most subtle layer.
 * **SerialConnect / RatflectorPanel** — connect UI.
 * **SnifferPanel** (`SnifferPanel.tsx:1`) + **EventLog** (`EventLog.tsx:1`) — `snifferStore` hex/ASCII & `eventStore` diagnostics.
 * **PingPanel** — renders `pingStore` history.
-* **WikiPanel/InfoPanel/AuthPanel** — markdown wiki and auth UI.
+* **WikiPanel/InfoPanel/AuthPanel** — markdown wiki and auth UI. WikiPanel renders only the six operator pages under `docs/wiki/` (imported with `?raw`, so they work offline); the developer docs are links to the repo, and `isInternalHref()` (`WikiPanel.tsx:1`) is what decides whether a link resolves in-app or opens GitHub.
 
 All components are function components reading stores via selectors; no prop-drilling of engines.
 

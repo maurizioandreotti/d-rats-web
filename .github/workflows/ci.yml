@@ -3,6 +3,9 @@ name: ci
 on:
   push:
   pull_request:
+  # Manual run, so the gates can be checked on demand (and so the job can be
+  # verified to actually execute on this repo).
+  workflow_dispatch:
 
 jobs:
   ci:

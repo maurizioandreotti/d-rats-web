@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect } from 'react'
 import { useRpcStore } from '../store/rpc-store'
 import { useEventStore } from '../store/event-store'
 import { useFileStore } from '../store/file-store'
+import { useConfigStore } from '../store/config-store'
 import type { RPCEngine } from '../engine/rpc'
 import type { PortConfig } from '../types'
 import { errorText } from '../utils/format'
@@ -23,6 +24,37 @@ function splitInfo(info: string): { size: string; date: string } {
   return match ? { size: match[1]!, date: match[2]! } : { size: info, date: '' }
 }
 
+// The delete gate is not ours: it lives on the peer, in its own "Allow files delete from" list,
+// which the reference checks *before* the password. So the confirmation has to name the exact string
+// the peer compares, because that is what the peer's operator has to have on the list, and it is not
+// always what our Config panel shows — the frame header carries 8 bytes of the callsign, and a blank
+// callsign can never be matched by any list.
+export const WIRE_CALLSIGN_BYTES = 8
+
+export function deleteConfirmMessage(callsign: string, station: string, filename: string): string {
+  const head = `Delete "${filename}" on ${station}? This cannot be undone.`
+
+  if (!callsign) {
+    // Saying this before sending saves a round trip on the air: with nothing to match, the only answer
+    // the peer can give is a refusal.
+    return `${head}
+
+Your callsign is not configured, so the peer has nothing to match on its allow list and can only answer "Access denied". Add your callsign in the Config panel first.`
+  }
+
+  const wire = callsign.slice(0, WIRE_CALLSIGN_BYTES)
+  // The reference compares the callsign as it arrives in the header, so a longer one is matched as its
+  // first 8 bytes; naming the shape the peer sees is what makes a list entry work on the first try.
+  const shape =
+    wire === callsign
+      ? callsign
+      : `${callsign} — the header carries only its first ${WIRE_CALLSIGN_BYTES} bytes, so the peer compares "${wire}"`
+
+  return `${head}
+
+${station} only honours this if its own "Allow files delete from" list contains ${shape}. That list is on the peer: nothing here can change it. If the callsign is not on it, the peer answers "Access denied for ${callsign}" and nothing is deleted.`
+}
+
 export function RemoteBrowser({
   rpcRef,
   heardStations,
@@ -42,6 +74,7 @@ export function RemoteBrowser({
   const setDisconnected = useRpcStore((s) => s.setDisconnected)
   const addTransfer = useFileStore((s) => s.addTransfer)
   const updateTransfer = useFileStore((s) => s.updateTransfer)
+  const myCallsign = useConfigStore((s) => s.config.myCallsign)
   const listing = station ? listings[station] : undefined
   const isConnected = listing?.status === 'connected'
 
@@ -119,8 +152,11 @@ export function RemoteBrowser({
 
     // The password prompt is not a confirmation: typing it is not the same as
     // deciding to remove the file, and on a remote station the deletion happens
-    // on the peer's disk with nothing left to recover.
-    if (!window.confirm(`Delete "${selectedFile}" on ${station}? This cannot be undone.`)) return
+    // on the peer's disk with nothing left to recover. The confirmation also carries the
+    // whitelist requirement, because that is the part the operator cannot fix from here: the peer
+    // refuses a delete from a callsign it does not have on its own allow list, and a refusal looks
+    // like a broken button rather than like a missing list entry.
+    if (!window.confirm(deleteConfirmMessage(myCallsign, station, selectedFile))) return
 
     const password = window.prompt(`Password to delete "${selectedFile}" on ${station}:`)
     if (password === null) return
@@ -151,7 +187,7 @@ export function RemoteBrowser({
     } finally {
       setBusy(null)
     }
-  }, [station, selectedFile, port, rpcRef, setConnected])
+  }, [station, selectedFile, port, rpcRef, setConnected, myCallsign])
 
   return (
     <div className="file-pane">

@@ -72,7 +72,7 @@ describe('the drain estimate the wait is built from', () => {
 // Only the driver boundary is faked: the write loop is the production code. A `write()` that resolves
 // immediately is exactly the situation the pacing exists for — the browser accepts the bytes long
 // before the radio has carried them.
-function fakePort(chunksWritten: number[]) {
+function fakePort(chunksWritten: number[], stamps?: number[]) {
   const port = {
     open: async () => {},
     close: async () => {},
@@ -89,6 +89,7 @@ function fakePort(chunksWritten: number[]) {
       getWriter: () => ({
         write: async (data: Uint8Array) => {
           chunksWritten.push(data.length)
+          if (stamps) stamps.push(Date.now())
         },
         close: async () => {},
         releaseLock: () => {},
@@ -127,6 +128,40 @@ describe('what the write loop does with the configured values', () => {
     await serial.send(new Uint8Array(8))
     expect(chunks).toEqual([8])
     expect(Date.now() - started).toBeLessThan(50)
+  })
+
+  it('with the pause at 0 the gap between chunks is the air time alone', async () => {
+    // The no-pause case is what a field test is run with, so it has to be pinned: the loop still
+    // cannot run ahead of the link, but nothing is added on top of the air time. This is the
+    // difference between "the bytes reach the driver back to back at the link rate" and the
+    // configured pause, which puts an idle gap on the line after every piece — the thing that makes
+    // the radio flush a short data frame instead of a full one.
+    const chunks: number[] = []
+    const stamps: number[] = []
+    const serial = new RadioSerial()
+    await serial.connect(fakePort(chunks, stamps), {
+      ...serialConfig({ chunkBytes: 4, chunkPauseMs: 0 }),
+    } as RadioSerialConfig)
+
+    const started = Date.now()
+    await serial.send(new Uint8Array(20))
+    const total = Date.now() - started
+
+    const drain = chunkDrainMs(9600, 10, 4)
+    expect(chunks).toEqual([4, 4, 4, 4, 4])
+    expect(serial.txPacing).toEqual({ chunkBytes: 4, pauseMs: 0, totalMs: drain })
+
+    const gaps = stamps.slice(1).map((t, i) => t - stamps[i]!)
+    expect(gaps.length).toBe(4)
+    for (const gap of gaps) {
+      // The wait is the drain, so a gap shorter than the air time would mean the loop ran ahead of
+      // the link anyway.
+      expect(gap).toBeGreaterThanOrEqual(drain)
+      // A configured pause would have made each gap drain + 10 ms, i.e. the total at least 56 ms.
+      expect(gap).toBeLessThan(drain + 30)
+    }
+    expect(total).toBeGreaterThanOrEqual(4 * drain)
+    expect(total).toBeLessThan(4 * (drain + 30))
   })
 
   it('uses the values pushed by a config change, not the ones captured at connect', async () => {

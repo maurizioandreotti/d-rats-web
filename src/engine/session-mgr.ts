@@ -333,17 +333,31 @@ export class SessionManager {
       const waitMs = attempt === 0 ? this.newSessionRetryMsFirst : this.newSessionRetryMsRest
       const peerId = await new Promise<number | null>((resolve) => {
         this.pendingAcks.set(localId, resolve)
-        void this.sendControlFrame(
+        // The wait is armed when the request is on the air, not when it was queued.
+        // The reference writes and then waits (`control.py new_session()`), so its whole
+        // window is link time. Arming the timer at call time spends part of it inside the
+        // transmit gate's configured pre-burst delay, and a peer answering inside the
+        // reference's window reads as "too late": in the 2026-12-04 capture the call was at
+        // 15:55:31.1, the request went out 2.1 s later, the peer acked 4.31 s after that
+        // write — inside 5 s — yet a second identical request went out because the timer had
+        // already expired, which is the same request appearing twice on the peer's side.
+        const armWait = () => {
+          setTimeout(() => {
+            if (this.pendingAcks.has(localId)) {
+              this.pendingAcks.delete(localId)
+              resolve(null)
+            }
+          }, waitMs)
+        }
+        this.sendControlFrame(
           destStation,
           newSessionControlType(sessionType),
           encodeNewSessionRequest(localId, name),
         )
-        setTimeout(() => {
-          if (this.pendingAcks.has(localId)) {
-            this.pendingAcks.delete(localId)
-            resolve(null)
-          }
-        }, waitMs)
+          .then(armWait)
+          // Nothing went on the air, so no answer can arrive; but retrying immediately would
+          // loop against a dead port, so the window still bounds the pass.
+          .catch(armWait)
       })
 
       if (peerId !== null) return localId

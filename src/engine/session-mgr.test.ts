@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
+import { CONTROL_TYPE_ACK, SESSION_TYPE_FILEXFER, encodeSessionAck } from './control'
+import { SESSION_CONTROL } from './ddt2'
 import type { DDT2Frame } from '../types'
 
 function makeFrame(destStation: string): DDT2Frame {
@@ -15,6 +17,24 @@ function makeFrame(destStation: string): DDT2Frame {
       destStation,
     },
     data: new Uint8Array(),
+  }
+}
+
+// The peer's answer to a new-session request, in the shape the 2026-12-04 capture shows:
+// a 2-byte payload [requesterId, peerId] on the control channel.
+function controlFrame(destStation: string, type: number, data: Uint8Array, sourceStation = 'IZ2LXI'): DDT2Frame {
+  return {
+    header: {
+      magic: 0x22,
+      seq: 0,
+      sessionId: SESSION_CONTROL,
+      type,
+      checksum: 0,
+      length: data.length,
+      sourceStation,
+      destStation,
+    },
+    data,
   }
 }
 
@@ -107,5 +127,81 @@ describe('the outgoing event line', () => {
     await sessionMgr.outgoing(makeFrame('W1BBB'))
 
     expect(order).toEqual(['queued', 'written', 'event line'])
+  })
+})
+
+describe('the new-session retry window', () => {
+  // Shape of the 2026-12-04T19-02-55 capture: the transmit gate held the first burst ~2.1 s
+  // (force_delay = -2), the peer answered 4.31 s after the bytes went on the air — inside the
+  // reference's 5 s window — and a second identical request went out anyway, because the window
+  // had been counted from the call rather than from the write.
+  const GATE_DELAY_MS = 2100
+  const ACK_AFTER_WRITE_MS = 4310
+
+  it('does not resend a request whose window is still open when the gate delayed the write', async () => {
+    vi.useFakeTimers()
+    try {
+      const sessionMgr = new SessionManager()
+      sessionMgr.setStation('IZ2LXI-P')
+      sessionMgr.setRetryTiming({ newSessionRetries: 2 })
+
+      let requests = 0
+      // The callback is the write: it resolves when the bytes are handed to the driver, which with
+      // the gate active is after its configured pre-burst delay.
+      sessionMgr.setOutgoingCallback(async () => {
+        requests += 1
+        await new Promise((resolve) => setTimeout(resolve, GATE_DELAY_MS))
+      })
+
+      const session = sessionMgr.startSession(SESSION_TYPE_FILEXFER, 'IZ2LXI-P', 'test.txt')
+
+      await vi.advanceTimersByTimeAsync(GATE_DELAY_MS)
+      expect(requests).toBe(1)
+
+      // The peer's ack, 4.31 s after the write. Counting the 5 s from the call would have expired
+      // here at 2.9 s, and the field log shows exactly that: the same request appearing twice.
+      await vi.advanceTimersByTimeAsync(ACK_AFTER_WRITE_MS)
+      await sessionMgr.incoming(controlFrame('IZ2LXI-P', CONTROL_TYPE_ACK, encodeSessionAck(4, 6), 'IZ2LXI'))
+
+      await expect(session).resolves.toBe(4)
+
+      // Finish the window: an expired timer must not put a second request on the air for a
+      // negotiation that is already answered.
+      await vi.advanceTimersByTimeAsync(700)
+      expect(requests).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the whole configured window after the write, so a silent peer is retried at write + 5s', async () => {
+    vi.useFakeTimers()
+    try {
+      const sessionMgr = new SessionManager()
+      sessionMgr.setStation('IZ2LXI-P')
+      sessionMgr.setRetryTiming({ newSessionRetries: 2 })
+
+      let requests = 0
+      sessionMgr.setOutgoingCallback(async () => {
+        requests += 1
+        await new Promise((resolve) => setTimeout(resolve, GATE_DELAY_MS))
+      })
+
+      const started = sessionMgr.startSession(SESSION_TYPE_FILEXFER, 'IZ2LXI-P', 'test.txt')
+      started.catch(() => {})
+
+      await vi.advanceTimersByTimeAsync(GATE_DELAY_MS + 4900)
+      // 4.9 s after the request went on the air: still inside the window, so the gate's delay has
+      // not eaten into it.
+      expect(requests).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(100)
+      expect(requests).toBe(2)
+
+      await vi.advanceTimersByTimeAsync(GATE_DELAY_MS + 15000)
+      await expect(started).rejects.toThrow(/control-channel requests/)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

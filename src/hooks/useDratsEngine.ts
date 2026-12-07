@@ -18,6 +18,7 @@ import { useConfigStore } from '../store/config-store'
 import { useEventStore } from '../store/event-store'
 import type { DDT2Frame } from '../types'
 import { StationStatus } from '../types'
+import { rowState, stallLine } from '../utils/format'
 
 export function useDratsEngine() {
   const transportMgrRef = useRef<TransportManager | null>(null)
@@ -233,10 +234,9 @@ export function useDratsEngine() {
       if (!existing) return
       // The row has to mirror the phase the engine is actually in — it used to be set
       // once at session establishment, so a receive-side stall showed a state the engine
-      // had already left. The engine's 'failed' and the UI's 'error' are the same word
-      // for a transfer that stopped.
-      const state = phase === 'failed' ? 'error' : phase
-      store.updateTransfer(existing.id, { state, timestamp: Date.now() })
+      // had already left. The engine's 'failed' and the row's 'error' are the same fact, and
+      // `rowState()` is the only place that decides how it is shown.
+      store.updateTransfer(existing.id, { state: rowState(phase), timestamp: Date.now() })
       // The moment worth a line in the log is the one a field test cannot see from a
       // progress bar: we answered, and the peer has not sent anything since.
       if (phase === 'awaiting-block') {
@@ -296,20 +296,28 @@ export function useDratsEngine() {
           )
       }
     })
-    // Only the receive side reports a cause, because its wait runs detached from any
-    // caller that could catch an error; the send side still throws to whoever created
-    // the row. What this adds is the reason a transfer sits at 0% instead of closing
-    // silently after the idle window — and the same sentence is kept on the row, so the
+    // Every stall is reported here, on both sides, because the engine is the only place that knows the
+    // phase it happened in: the send-side wait runs inside the engine too, so a caller that catches the
+    // error has the sentence but not the phase. What this adds is the reason a transfer sits at 0%
+    // instead of closing silently after the idle window, and the same sentence is kept on the row so the
     // Files tab can be read while the transfer is running instead of after the fact.
-    fileTransfer.setOnFailure((sessionId, station, reason) => {
+    fileTransfer.setOnFailure((failure) => {
       const store = useFileStore.getState()
-      const existing = store.transfers.find((t) => t.sessionId === sessionId)
+      const existing = store.transfers.find((t) => t.sessionId === failure.sessionId)
       if (existing) {
-        store.updateTransfer(existing.id, { state: 'error', timestamp: Date.now(), cause: reason })
+        // `error` says it stopped, `failedPhase` says where, `cause` says what the wire did. Without the
+        // phase a red row reads as both a handshake frame lost on the air and a peer that never sent a
+        // block, and those are fixed differently.
+        store.updateTransfer(existing.id, {
+          state: rowState('failed'),
+          failedPhase: failure.phase,
+          cause: failure.reason,
+          timestamp: Date.now(),
+        })
       }
       useEventStore.getState().addEvent({
         time: Date.now(),
-        text: `[File] Transfer with ${station} stopped: ${reason}`,
+        text: `[File] Transfer with ${failure.station} stopped: ${stallLine(failure.phase, failure.reason)}`,
         type: 'frame',
       })
     })

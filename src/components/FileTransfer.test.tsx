@@ -70,6 +70,80 @@ describe('the transfer row and its cause', () => {
     expect(row.textContent).not.toContain('spans attributed')
   })
 
+  // Issue #26: two stalls that both show 0% and `Error` are not the same fault. Block 0 is the offer
+  // on the send side and our own answer on the receive side, so the row has to carry the phase the
+  // engine was in when the wait fired — that is the only thing that tells an operator which of the
+  // two to fix. The same field cause is used for both rows on purpose: what differs is the phase.
+  it('names the phase a red row stopped in, so the same block number is not read as one fault', () => {
+    const cause =
+      'no progress on block(s) [0] for 90s (the peer stopped answering; what arrived here: IZ2LXI ' +
+      'never answered the request for those blocks)'
+
+    useFileStore.getState().addTransfer({
+      id: 'row-send',
+      sessionId: 7,
+      filename: 'test.txt',
+      size: 22,
+      transferred: 0,
+      direction: 'send',
+      state: 'error',
+      station: 'IZ2LXI',
+      timestamp: 1,
+      cause,
+      failedPhase: 'offer-unacked',
+    })
+    useFileStore.getState().addTransfer({
+      id: 'row-recv',
+      sessionId: 8,
+      filename: 'out.bin',
+      size: 22,
+      transferred: 0,
+      direction: 'receive',
+      state: 'error',
+      station: 'IZ2LXI',
+      timestamp: 1,
+      cause,
+      failedPhase: 'awaiting-block',
+    })
+
+    render(<FileTransfer fileRef={fileRef} rpcRef={rpcRef} />)
+
+    // The phase is the first thing on the row, so it survives the clause being cut: the evidence is
+    // in the title, and the phase has to be on the part a field test reads.
+    expect(screen.getByTitle(`stalled in phase offer-unacked — ${cause}`).textContent).toBe(
+      'stalled in phase offer-unacked — no progress on block(s) [0] for 90s',
+    )
+    expect(screen.getByText('the peer has not received the offer block')).toBeTruthy()
+
+    expect(screen.getByTitle(`stalled in phase awaiting-block — ${cause}`).textContent).toBe(
+      'stalled in phase awaiting-block — no progress on block(s) [0] for 90s',
+    )
+    expect(screen.getByText('we answered "OK"; nothing has come back from the peer yet')).toBeTruthy()
+  })
+
+  it('shows the cause alone for a failure the engine had no phase for', () => {
+    // A session that never started or a folder that could not be read is not a stalled transfer, so
+    // the row must not claim a phase it was never in.
+    const cause = 'Could not read "a.txt" from the shared folder'
+    useFileStore.getState().addTransfer({
+      id: 'row-no-phase',
+      sessionId: -1,
+      filename: 'a.txt',
+      size: 5,
+      transferred: 0,
+      direction: 'send',
+      state: 'error',
+      station: 'IZ2LXI',
+      timestamp: 1,
+      cause,
+    })
+
+    render(<FileTransfer fileRef={fileRef} rpcRef={rpcRef} />)
+
+    expect(screen.getByTitle(cause).textContent).toBe(cause)
+    expect(screen.queryByText((_, element) => element?.className === 'transfer-hint')).toBeNull()
+  })
+
   it('records a Stop as our own action, so a red row does not read as a peer that stopped answering', () => {
     useFileStore.getState().addTransfer({
       id: 'row-2',

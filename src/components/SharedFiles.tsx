@@ -4,7 +4,8 @@ import { useFileStore } from '../store/file-store'
 import { useConfigStore } from '../store/config-store'
 import { useEventStore } from '../store/event-store'
 import { isSupported, readFolderFile } from '../engine/local-files'
-import { errorText, formatFileSize } from '../utils/format'
+import { errorText, formatFileSize, rowState } from '../utils/format'
+import { FileTransferError } from '../engine/file'
 import type { FileTransferEngine } from '../engine/file'
 
 interface SharedFilesProps {
@@ -91,13 +92,20 @@ export function SharedFiles({ fileRef, station }: SharedFilesProps) {
         updateTransfer(id!, { sessionId, ...(compressedSize !== undefined ? { size: compressedSize } : {}) })
       })
     } catch (err) {
-      const cause = errorText(err)
-      if (id) updateTransfer(id, { state: 'error', timestamp: Date.now(), cause })
-      useEventStore.getState().addEvent({
-        time: Date.now(),
-        text: `[File] Upload to ${station} failed: ${cause}`,
-        type: 'frame',
-      })
+      // A stall inside the engine is reported by the engine, which is the only place that knows the
+      // phase it stalled in; the row and the Events line are written there, so writing them again here
+      // would put two wordings for the same fact in the same session. What is left for this catch is
+      // what the engine could not report: a session that never started, or a file that could not be
+      // read from the folder.
+      if (!(err instanceof FileTransferError)) {
+        const cause = errorText(err)
+        if (id) updateTransfer(id, { state: rowState('failed'), timestamp: Date.now(), cause })
+        useEventStore.getState().addEvent({
+          time: Date.now(),
+          text: `[File] Upload to ${station} failed: ${cause}`,
+          type: 'frame',
+        })
+      }
     } finally {
       setUploading(false)
     }

@@ -1,4 +1,4 @@
-import type { AppConfig, DDT2Frame } from '../types'
+import type { AppConfig, DDT2Frame, FileTransferFailure, FileTransferPhase } from '../types'
 import { SessionManager } from './session-mgr'
 import { SESSION_TYPE_FILEXFER } from './control'
 import { deflate, inflate, ENCODED_HEADER, ENCODED_TRAILER, HEADER_SIZE } from './ddt2'
@@ -176,18 +176,29 @@ export type FileTransferNoAckCallback = (
 // sent and no data block coming back (receive side), then data. Reporting these
 // as they happen is what lets a 0% row be read as a link problem instead of a
 // stuck progress bar.
-export type FileTransferPhase =
-  | 'offer-unacked'
-  | 'awaiting-offer'
-  | 'awaiting-response'
-  | 'awaiting-block'
-  | 'transferring'
-  | 'complete'
-  | 'failed'
+export type { FileTransferPhase } from '../types'
 export type FileTransferPhaseCallback = (sessionId: number, phase: FileTransferPhase) => void
-// The reason a transfer ended without moving, named from the engine's own view:
-// which side lost the packet, and what we were waiting for when it stopped.
-export type FileTransferFailureCallback = (sessionId: number, station: string, reason: string) => void
+// The reason a transfer ended without moving, named from the engine's own view: which side lost the
+// packet, and what we were waiting for when it stopped. The phase is part of it because the block
+// number cannot say which of the two it is — see `FileTransferFailure` in types.
+export type FileTransferFailureCallback = (failure: FileTransferFailure) => void
+
+// The error a stalled transfer throws to its caller. The phase has to travel with it: a component that
+// catches an error outside the engine has the sentence but not the phase, and the phase is only known
+// inside the loop that was waiting. So the engine reports the stall through `failTransfer()` and hands
+// the caller the same fact as data, not as a sentence to re-parse.
+export class FileTransferError extends Error {
+  phase: FileTransferPhase
+
+  constructor(message: string, phase: FileTransferPhase, cause?: unknown) {
+    super(message)
+    this.name = 'FileTransferError'
+    this.phase = phase
+    // `cause` is the standard field for what an error is wrapping (ES2022), so the underlying fact — a
+    // stream that would not inflate, for example — survives instead of being flattened into the message.
+    if (cause !== undefined) this.cause = cause
+  }
+}
 
 // An ACK is a real answer even when it acks nothing (the reference logs
 // "Sending NAK for block %i" but never puts a NAK on the wire — the payload is
@@ -261,17 +272,9 @@ export interface PartialFileStore {
 // the peer's "OK"; 'awaiting-block' is the receiver after it has answered, waiting
 // for the first data block. They are different failures and must not look the same
 // in the UI: on a lossy link the first is far more common, and all of them show 0%.
-type TransferPhase =
-  | 'offer-unacked'
-  | 'awaiting-offer'
-  // Only the manual-accept path can sit here; the auto-accept path goes straight to
-  // 'awaiting-block', so this phase is never reported to the UI.
-  | 'awaiting-accept'
-  | 'awaiting-response'
-  | 'awaiting-block'
-  | 'transferring'
-  | 'complete'
-  | 'failed'
+// The engine's phases are the ones in types (`FileTransferPhase`), so the engine, the row and the
+// wording function cannot disagree about what a phase is called.
+type TransferPhase = FileTransferPhase
 
 interface TransferState {
   sessionId: number
@@ -688,17 +691,23 @@ export class FileTransferEngine {
   }
 
   // A stall has to name its cause — which side lost the packet and what we were
-  // waiting for when it stopped. Only the receive side needs this as a callback,
-  // because its wait runs detached from any caller that could catch an error; the send
-  // side still throws to the caller that created the row.
-  private failTransfer(state: TransferState, reason: string): void {
+  // waiting for when it stopped — and the phase it was sitting in, because the block
+  // number alone cannot: block 0 is the offer on the send side and our own answer on
+  // the receive side. The reference reports its failure from inside the loop that owns
+  // the phase (`status()` in `send_file()`/`recv_file()`) and its caller only ever sees
+  // "Failed to send file (incomplete)", so the phase is captured here, before `failed`
+  // replaces it, and both sides report through this one path: the engine's event for the
+  // detached receive-side wait, and the same fact as data for the caller that created the row.
+  private failTransfer(state: TransferState, reason: string, cause?: unknown): FileTransferError {
+    const stalledIn = state.phase
     this.setPhase(state, 'failed')
     // A stalled download leaves its compressed prefix behind, which is what `recv_file()` does on
     // a session that ends incomplete: the next offer for the same name is answered with
     // RESUME:<size> and the transfer continues from there instead of starting at 0. Nothing is
     // saved when nothing arrived, and the write itself is never the cause reported here.
     void this.persistPartial(state)
-    this.onFailure?.(state.sessionId, state.destStation, reason)
+    this.onFailure?.({ sessionId: state.sessionId, station: state.destStation, phase: stalledIn, reason })
+    return new FileTransferError(reason, stalledIn, cause)
   }
 
   // Records what the peer did while the receive-side watchdog is waiting, before anyone
@@ -929,7 +938,11 @@ export class FileTransferEngine {
         // from it. On a link that cannot carry a whole file this is the difference between a
         // transfer that eventually finishes and one that starts from 0 every time.
         await this.persistPartial(state)
-        this.failTransfer(state, `received data did not inflate: ${err instanceof Error ? err.message : String(err)}`)
+        this.failTransfer(
+          state,
+          `received data did not inflate: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        )
         console.error(`[FileTransfer] Failed to inflate received data for "${state.filename}":`, err)
       }
       void this.sessionManager.endSession(state.sessionId)
@@ -1165,7 +1178,7 @@ export class FileTransferEngine {
 
     while (queue.length > 0 || outstanding.length > 0) {
       if (this.isCancelled(state)) {
-        throw new Error(`File transfer to ${state.destStation} was cancelled`)
+        throw this.failTransfer(state, `File transfer to ${state.destStation} was cancelled`)
       }
 
       queueNext()
@@ -1194,7 +1207,8 @@ export class FileTransferEngine {
       state.rttSize = 0
 
       if (attempt >= FILE_MAX_RETRIES) {
-        throw new Error(
+        throw this.failTransfer(
+          state,
           `File transfer to ${state.destStation} failed: no ACK for block(s) ` +
             `[${pending.map((b) => b.seq).join(', ')}] after ${FILE_MAX_RETRIES} attempts ` +
             `(${this.peerAnswerState(state)}; window ${windowSize} x ${this.blockSize} bytes)`,
@@ -1205,7 +1219,8 @@ export class FileTransferEngine {
           ? `the peer answered ${answered} time(s) without ever acknowledging the block — ` +
             'retransmitting the same block cannot recover it if the peer never receives it'
           : 'the peer stopped answering'
-        throw new Error(
+        throw this.failTransfer(
+          state,
           `File transfer to ${state.destStation} failed: no progress on block(s) ` +
             `[${pending.map((b) => b.seq).join(', ')}] for ` +
             `${Math.round(this.idleTimeoutMs / 1000)}s (${cause}; ` +
@@ -1363,13 +1378,12 @@ export class FileTransferEngine {
     const response = await this.waitForData(sessionId, FILE_OFFER_RESPONSE_TIMEOUT_MS)
     if (!response) {
       const cancelled = this.isCancelled(state)
-      // The send side reports the cause to its caller as an error, not through
-      // onFailure: the row was created by that caller and it is the one that can
-      // name the file. Only the receive side's wait runs detached from any caller.
-      this.setPhase(state, 'failed')
-      this.activeTransfers.delete(sessionId)
-      console.log('[sendFile] offer timeout/cancelled', { cancelled, sessionId })
-      throw new Error(
+      // Both sides report the stall through `failTransfer()`, so the phase the transfer was sitting in
+      // reaches the row even here: the caller that created the row cannot know that the offer was
+      // already acknowledged and only the peer's answer is missing — that is what separates
+      // `offer-unacked` from `awaiting-response`, and the two are fixed differently.
+      const error = this.failTransfer(
+        state,
         cancelled
           ? `File transfer to ${dest} was cancelled`
           : `File transfer to ${dest} failed: the offer was acknowledged but ` +
@@ -1377,6 +1391,9 @@ export class FileTransferEngine {
             `(D-RATS has no reject path, so its "OK" was either lost on the link or never sent — ` +
             `what arrived here: ${this.wireObservation(state)})`,
       )
+      this.activeTransfers.delete(sessionId)
+      console.log('[sendFile] offer timeout/cancelled', { cancelled, sessionId })
+      throw error
     }
 
     const text = new TextDecoder().decode(response)
@@ -1385,9 +1402,12 @@ export class FileTransferEngine {
     if (text.startsWith('RESUME:')) {
       offset = parseInt(text.slice(7), 10) || 0
     } else if (text !== 'OK') {
-      this.setPhase(state, 'failed')
+      const error = this.failTransfer(
+        state,
+        `File transfer to ${dest} failed: unexpected response "${text}"`,
+      )
       this.activeTransfers.delete(sessionId)
-      throw new Error(`File transfer to ${dest} failed: unexpected response "${text}"`)
+      throw error
     }
     // A `RESUME` means the peer already holds the compressed prefix up to `offset` in its
     // `<name>.part`, so the total shrinks to what is still to go. The stream is continuous across

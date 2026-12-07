@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
 import {
   FileTransferEngine,
+  FileTransferError,
   FILE_MAX_RETRIES,
   DEFAULT_FILE_BLOCK_SIZE,
   clampBlocksize,
@@ -14,7 +15,7 @@ import {
   type PartialFileStore,
 } from './file'
 import { SESSION_CONTROL, deflate } from './ddt2'
-import type { DDT2Frame } from '../types'
+import type { DDT2Frame, FileTransferFailure } from '../types'
 
 // Wires two independent SessionManager/FileTransferEngine pairs together as if
 // they were two stations talking over a shared radio link, so the control-
@@ -373,8 +374,8 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     const stationB = makeLinkedStation('W1UUU')
     stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 100, idleTimeoutMs: 600 })
 
-    const failures: string[] = []
-    stationB.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+    const failures: FileTransferFailure[] = []
+    stationB.fileTransfer.setOnFailure((failure) => failures.push(failure))
     const bPhases: string[] = []
     stationB.fileTransfer.setOnPhase((_sessionId, phase) => bPhases.push(phase))
 
@@ -405,8 +406,12 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     // The idle window is the whole point of this test, so the wait has to be longer
     // than the window itself rather than relying on vitest's 1s default.
     await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 3000 })
-    expect(failures[0]).toMatch(/no data block from W1TTT within \d+s of our answer/)
+    expect(failures[0]!.reason).toMatch(/no data block from W1TTT within \d+s of our answer/)
     expect(bPhases).toEqual(['awaiting-block', 'failed'])
+    // The failure has to carry the phase it happened in, not only the sentence. Here the stall is
+    // read from the phase alone: block 0 is our own answer, so a row that only says "block [0]"
+    // could be a lost offer as well, and the two are fixed differently.
+    expect(failures[0]!.phase).toBe('awaiting-block')
   }, 20000)
 
   it('names the cause when nothing answers our answer at all', async () => {
@@ -414,8 +419,8 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     const stationB = makeLinkedStation('W1WWW')
     stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 50, idleTimeoutMs: 6000 })
 
-    const failures: string[] = []
-    stationB.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+    const failures: FileTransferFailure[] = []
+    stationB.fileTransfer.setOnFailure((failure) => failures.push(failure))
 
     // The control channel negotiates the session, so B answers the offer, but nothing B
     // sends reaches A: no ack, no reply. B has to say what it was waiting for instead of
@@ -435,7 +440,11 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     // The failure here is the retry cap, so the wait has to cover the whole backoff
     // schedule the watchdog runs through: 50 * (1+2+...+10) ms.
     await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 8000 })
-    expect(failures[0]).toMatch(/no ACK for our answer block from W1VVV after 10 requests/)
+    expect(failures[0]!.reason).toMatch(/no ACK for our answer block from W1VVV after 10 requests/)
+    // B is the receive side: block 0 here is its own "OK", not an offer it was waiting for.
+    // A row that only shows "block [0]" cannot tell those two apart, so the phase has to come
+    // from the engine with the failure.
+    expect(failures[0]!.phase).toBe('awaiting-block')
   }, 20000)
 
   it('retransmits a block lost on the air once per backoff, not once per answer', async () => {
@@ -452,8 +461,8 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
       minRateBps: 100000,
     })
 
-    const failures: string[] = []
-    stationA.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+    const failures: FileTransferFailure[] = []
+    stationA.fileTransfer.setOnFailure((failure) => failures.push(failure))
 
     // The reference only re-sends its `outstanding` blocks when is_timeout() says the
     // window's time has elapsed; an answer that acks nothing clears waiting_for_ack and
@@ -481,18 +490,27 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     })
 
     stationB.fileTransfer.setOnOffer(() => {})
-    await stationA.fileTransfer.sendFile('lossy.bin', new Uint8Array([1, 2, 3]), 'W1MMM').catch((err) => {
-      failures.push(err instanceof Error ? err.message : String(err))
-    })
+    const thrown = await stationA.fileTransfer.sendFile('lossy.bin', new Uint8Array([1, 2, 3]), 'W1MMM').catch(
+      (err) => err,
+    )
 
     expect(dataPasses).toBeGreaterThan(1)
     expect(dataPasses).toBeLessThanOrEqual(FILE_MAX_RETRIES + 2)
+    // One report per stall: the callback is the single place a stall is written, so the row and the
+    // Events line cannot get two wordings for the same fact.
     expect(failures).toHaveLength(1)
-    expect(failures[0]).toMatch(/without ever acknowledging the block/)
+    expect(failures[0]!.reason).toMatch(/without ever acknowledging the block/)
     // The line has to say which of the two it is: an empty ACK proves the peer reads us,
     // silence proves it does not, and the two are fixed differently.
-    expect(failures[0]).toMatch(/answered with an ACK that acks nothing/)
-    expect(failures[0]).toMatch(/frame\(s\) arrived on this session/)
+    expect(failures[0]!.reason).toMatch(/answered with an ACK that acks nothing/)
+    expect(failures[0]!.reason).toMatch(/frame\(s\) arrived on this session/)
+    // The block that was lost is the offer, and only the engine knows that: block 0 on the send side
+    // is the offer, on the receive side it is the answer. The caller that created the row has the
+    // sentence but not the phase, so the same fact has to travel with the error it catches.
+    expect(failures[0]!.phase).toBe('offer-unacked')
+    expect(thrown).toBeInstanceOf(FileTransferError)
+    expect((thrown as FileTransferError).phase).toBe('offer-unacked')
+    expect((thrown as FileTransferError).message).toBe(failures[0]!.reason)
   }, 20000)
 
   it('sends blocks of the configured size, the value the peer must be set to as well', async () => {
@@ -531,9 +549,9 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     stationA.fileTransfer.setHandshakeTiming({ minTimeoutMs: 50, idleTimeoutMs: 1000 })
     stationB.fileTransfer.setHandshakeTiming({ minTimeoutMs: 50, idleTimeoutMs: 1000 })
 
-    const failures: string[] = []
+    const failures: FileTransferFailure[] = []
     const localIds: Record<string, number> = {}
-    stationB.fileTransfer.setOnFailure((_sessionId, _station, reason) => failures.push(reason))
+    stationB.fileTransfer.setOnFailure((failure) => failures.push(failure))
 
     // The shape the field link showed: the small request frames arrive every pass, the
     // ~1 KB data block never decodes. Attribution comes from the span's header, so the
@@ -573,9 +591,13 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     void stationA.fileTransfer.sendFile('corrupt.bin', new Uint8Array([1, 2, 3]), 'W1CF2').catch(() => {})
 
     await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 5000 })
-    expect(failures[0]).toMatch(/could not be read \(truncated x\d+\)/)
-    expect(failures[0]).toMatch(/lower the block size on both sides/)
-    expect(failures[0]).toMatch(/arrived on this session/)
+    expect(failures[0]!.reason).toMatch(/could not be read \(truncated x\d+\)/)
+    expect(failures[0]!.reason).toMatch(/lower the block size on both sides/)
+    expect(failures[0]!.reason).toMatch(/arrived on this session/)
+    // The receive side is the one that reports here, and the phase it reports is the one it was
+    // sitting in when the watchdog fired: it had answered and was waiting for a block. Had this
+    // been the offer that never decoded, the phase would be `offer-unacked` and the fix different.
+    expect(failures[0]!.phase).toBe('awaiting-block')
 
     // Close both sides so no worker is left running when the test ends. Session ids are
     // directional, so each side is cancelled with its own id.
@@ -896,8 +918,8 @@ describe('a resumed download (.part)', () => {
     let deliveredDataBlocks = 0
     // The receiver's watchdog is a detached task, so its failure is not something a caller can catch:
     // the test has to wait for the callback to fire before reading the part file it left behind.
-    const firstFailure = new Promise<string>((resolve) => {
-      stationB.fileTransfer.setOnFailure((_sessionId, _dest, reason) => resolve(reason))
+    const firstFailure = new Promise<FileTransferFailure>((resolve) => {
+      stationB.fileTransfer.setOnFailure((failure) => resolve(failure))
     })
 
     // Session 1 is the field shape: the peer gets the offer and three blocks, then nothing reaches it,
@@ -956,13 +978,17 @@ describe('a resumed download (.part)', () => {
     const compressed = await deflate(original)
 
     await stationA.fileTransfer.sendFile('cross.bin', original, 'W1RX2').catch(() => {})
-    const reason = await firstFailure
+    const failure = await firstFailure
     // The cause is read-side wording, not a send-side timeout: the peer answered, then nothing arrived.
     // With part of the stream already in hand, the line has to say how much arrived before it stopped,
     // because that is what makes the next session's RESUME possible.
-    expect(reason).toContain('no data block from W1RX1')
-    expect(reason).toContain('the link carried 3 block(s)')
-    expect(reason).toContain('kept as the part file')
+    expect(failure.reason).toContain('no data block from W1RX1')
+    expect(failure.reason).toContain('the link carried 3 block(s)')
+    expect(failure.reason).toContain('kept as the part file')
+    // A stall that happened after real progress has to name the data phase, not the handshake one:
+    // three blocks arrived before it stopped, so this is the fourth of the phases the issue lists and
+    // the only one fixed by lowering the block size rather than by re-asking for the offer.
+    expect(failure.phase).toBe('transferring')
     expect(answers.length).toBe(1)
 
     // `recv_file()` writes the prefix on a session that ends incomplete, which is the state the next

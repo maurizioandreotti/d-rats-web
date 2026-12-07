@@ -68,6 +68,49 @@ export const SessionType = {
 } as const
 export type SessionType = (typeof SessionType)[keyof typeof SessionType]
 
+// What a transfer is actually sitting on, in order: the offer block not acknowledged, then the
+// peer's answer not arriving (send side), or the answer sent and no data block coming back (receive
+// side), then data. They are different faults on a half-duplex link and all of them show 0%, so the
+// phase has to be a value the engine reports rather than something a row infers from a block number:
+// `block 0` is the offer on the send side and our own answer on the receive side.
+// 'awaiting-block' is the receive side after it has answered: the answer is on the air, and nothing
+// has come back. 'failed' is the engine's word for a transfer that stopped; on a row it is `error`,
+// and the phase it stopped in is kept in `failedPhase`.
+export type FileTransferPhase =
+  | 'offer-unacked'
+  | 'awaiting-offer'
+  // The engine's own phase between reading an offer and answering it. It is never shown on a row — a
+  // row cannot sit in it for more than the microseconds the answer takes — but a failure that happened
+  // in it still has to be reported with its real name, so it is part of the phase set.
+  | 'awaiting-accept'
+  | 'awaiting-response'
+  | 'awaiting-block'
+  | 'transferring'
+  | 'complete'
+  | 'failed'
+
+// The row's own shape adds the two states only a row can be in — a download we have only requested
+// (`offer`) and a session not negotiated yet (`negotiating`) — and shows a stalled transfer as
+// `error`. One mapping decides it (`rowState()` in utils/format.ts), so a row cannot claim a state the
+// engine is not in and the engine's `failed` and the row's `error` are not two wordings kept in two
+// places.
+export type TransferRowState =
+  | Exclude<FileTransferPhase, 'failed'>
+  | 'negotiating'
+  | 'offer'
+  | 'error'
+
+// One stall, as the engine reports it: the phase it happened in and what the wire actually did. The
+// phase is kept apart from the reason so the Files tab and the Events line read the same sentence
+// without either one re-deriving it from a block number.
+export interface FileTransferFailure {
+  sessionId: number
+  station: string
+  // The phase the transfer was sitting in when the wait fired, captured before `failed` replaced it.
+  phase: FileTransferPhase
+  reason: string
+}
+
 export interface FileTransferItem {
   id: string
   sessionId: number
@@ -75,19 +118,7 @@ export interface FileTransferItem {
   size: number
   transferred: number
   direction: 'send' | 'receive'
-  state:
-    | 'negotiating'
-    | 'awaiting-offer'
-    | 'offer'
-    | 'offer-unacked'
-    | 'awaiting-response'
-    // The engine's own phase names are mirrored here, so the row can never claim a
-    // state the engine is not in. 'awaiting-block' is the receive side after it has
-    // answered: the answer is on the air, and nothing has come back.
-    | 'awaiting-block'
-    | 'transferring'
-    | 'complete'
-    | 'error'
+  state: TransferRowState
   station: string
   timestamp: number
   // Set when a completed download was written to disk on its own. The row has to be able
@@ -101,6 +132,13 @@ export interface FileTransferItem {
   // never reformulated here, so a field log reads the same sentence in both tabs. A Stop by
   // the operator is a different fact and is recorded as such.
   cause?: string
+  // The phase the transfer was sitting in when it stopped. `state: 'error'` says something failed, and
+  // `cause` says what the wire did, but neither says where it failed: `block 0` is the offer on the
+  // send side and our own answer on the receive side, so a row that only says `error` cannot be read as
+  // a handshake frame lost on the air or as a peer that never sent a block — and those are fixed
+  // differently. It is kept apart from `state` because `state` is the display word for the failure and
+  // would otherwise lose the phase.
+  failedPhase?: FileTransferPhase
   // The two numbers the reference's own status line shows and a field test compares against:
   // bytes/s measured since the transfer started, and the blocks put on the air again. A row
   // that reads "0% (0 B/s) (23 retries)" is a link losing blocks; one that reads

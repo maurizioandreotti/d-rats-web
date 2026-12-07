@@ -8,7 +8,7 @@ import { useLocalFilesStore } from '../store/local-files-store'
 import { useEventStore } from '../store/event-store'
 import type { FileTransferEngine } from '../engine/file'
 import type { RPCEngine } from '../engine/rpc'
-import { formatFileSize as formatSize, shortCause } from '../utils/format'
+import { formatFileSize as formatSize, shortCause, phaseHint, stallLine } from '../utils/format'
 import { clampBlocksize, clampPipelineBlocks, windowBlocksFor } from '../engine/file'
 import { clampForceDelay, clampWarmupIdleSeconds, clampWarmupLength } from '../engine/transmit-gate'
 import { txPacingFromConfig } from '../engine/tx-pacing'
@@ -208,8 +208,8 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
             <div className="transfer-state">
               {t.state}
               {t.cause && (
-                <span className="transfer-cause" title={t.cause}>
-                  {shortCause(t.cause)}
+                <span className="transfer-cause" title={stallLine(t.failedPhase, t.cause)}>
+                  {shortCause(stallLine(t.failedPhase, t.cause))}
                 </span>
               )}
               {t.resumedFrom ? (
@@ -217,20 +217,20 @@ export function FileTransfer({ fileRef, rpcRef }: FileTransferProps) {
                   resumed from {formatSize(t.resumedFrom)} kept in the shared folder from an earlier attempt
                 </span>
               ) : null}
-              {t.state === 'negotiating' && t.sessionId === -1 && (
-                <span className="transfer-hint">session not established yet</span>
+              {(t.state === 'negotiating' || t.state === 'awaiting-offer') && t.sessionId === -1 && (
+                <span className="transfer-hint">{phaseHint(t.state)}</span>
               )}
-              {t.state === 'awaiting-offer' && t.sessionId === -1 && (
-                <span className="transfer-hint">our request is out; the peer has not sent the offer yet</span>
+              {(t.state === 'offer-unacked' ||
+                t.state === 'awaiting-response' ||
+                t.state === 'awaiting-block') &&
+                t.transferred === 0 && (
+                <span className="transfer-hint">{phaseHint(t.state)}</span>
               )}
-              {t.state === 'offer-unacked' && t.transferred === 0 && (
-                <span className="transfer-hint">the peer has not received the offer block</span>
-              )}
-              {t.state === 'awaiting-response' && t.transferred === 0 && (
-                <span className="transfer-hint">the offer was acked; the peer has not answered it</span>
-              )}
-              {t.state === 'awaiting-block' && t.transferred === 0 && (
-                <span className="transfer-hint">we answered "OK"; nothing has come back from the peer yet</span>
+              {/* A row that went red keeps the hint of the phase it stopped in. `error` alone says
+                  something failed, not where: block 0 is the offer on the send side and our own answer
+                  on the receive side, and the two are fixed differently. */}
+              {t.state === 'error' && t.failedPhase && phaseHint(t.failedPhase) && (
+                <span className="transfer-hint">{phaseHint(t.failedPhase)}</span>
               )}
               {(t.state === 'negotiating' ||
                 t.state === 'awaiting-offer' ||

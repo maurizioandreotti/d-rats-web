@@ -5,6 +5,7 @@ import { ChatEngine } from '../engine/chat'
 import { FileTransferEngine, blockParamsFromConfig } from '../engine/file'
 import { RPCEngine, formatFileListInfo, JOB_FILE_LIST } from '../engine/rpc'
 import { isValidCallsign } from '../engine/callsign'
+import { makeControlLineWriter } from '../engine/control-line'
 import { parseGps } from '../engine/gps'
 import { TransportManager } from '../engine/transport-manager'
 import { SESSION_CONTROL, SESSION_CHAT, SESSION_RPC, SESSION_POSITION } from '../engine/ddt2'
@@ -53,6 +54,9 @@ export function useDratsEngine() {
       })
 
       const { sessionId } = frame.header
+      // The control line was already written by `setOnControlFrame` when `incoming()` ran the FSM, so
+      // nothing is added here — and the number-only `[Frame]` line would read as a second fact for the
+      // same negotiation.
       if (sessionId === SESSION_CONTROL) return
 
       // The peer's negotiated session ID may collide with our fixed IDs (e.g.
@@ -123,8 +127,19 @@ export function useDratsEngine() {
 
     const sessionMgr = new SessionManager()
     sessionMgr.setStation(config.myCallsign || 'N0CALL')
+    // The control channel gets its own writer, for both directions. It used to be skipped in both paths
+    // — the incoming handler returned before writing anything, and the outgoing one returned on
+    // sessionId 0 — so a negotiation never appeared in Events even when the peer answered it, and the
+    // answer could be read only in the Sniffer. That is the question a field test asks when a transfer
+    // sits at 0%, so the line is written here: type name, the pair the ack carries, and which side
+    // answered.
+    const writeControlLine = makeControlLineWriter((text) =>
+      useEventStore.getState().addEvent({ time: Date.now(), text, type: 'frame' }),
+    )
+    sessionMgr.setOnControlFrame(writeControlLine)
     sessionMgr.setOnOutgoing((frame, portName) => {
-      if (frame.header.sessionId === SESSION_CONTROL) return
+      // Control frames are handed to `setOnControlFrame` by the engine instead, so this line never
+      // double-writes a negotiation.
       useEventStore.getState().addEvent({
         time: Date.now(),
         text: `[Frame] → session=${frame.header.sessionId} type=${frame.header.type} seq=${frame.header.seq} ${frame.header.sourceStation} → ${frame.header.destStation} via ${portName ?? 'first connected port'}`,

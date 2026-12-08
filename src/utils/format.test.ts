@@ -1,5 +1,16 @@
 import { describe, it, expect } from 'vitest'
-import { formatTime, displayName, errorText, shortCause, rowState, phaseHint, stallLine } from './format'
+import { formatTime, displayName, errorText, shortCause, rowState, phaseHint, stallLine, controlTypeName, controlLine } from './format'
+import {
+  CONTROL_TYPE_ACK,
+  CONTROL_TYPE_END,
+  SESSION_TYPE_FILEXFER,
+  encodeNewSessionRequest,
+  encodeSessionAck,
+  encodeSessionEnd,
+  newSessionControlType,
+} from '../engine/control'
+import { SESSION_CONTROL } from '../engine/ddt2'
+import type { DDT2Frame } from '../types'
 
 // The audit rule this test protects: a Config-panel field has to decide something. `showUtc` decides
 // the clock every panel prints, so the panels have to go through this function rather than calling
@@ -134,5 +145,89 @@ describe('stallLine', () => {
     expect(stallLine(undefined, 'Could not read "a.txt" from the shared folder')).toBe(
       'Could not read "a.txt" from the shared folder',
     )
+  })
+})
+
+// Issue #28: the control channel is where a negotiation is decided, and its frames never reached the
+// Events panel. A line that only carries `type=8` cannot be read, so the type has to come out as the
+// action it stands for, and an ack has to carry the pair it carries — the two numbers that decide which
+// session the data blocks travel on.
+describe('controlTypeName', () => {
+  it('names the action a control type number stands for', () => {
+    expect(controlTypeName(newSessionControlType(SESSION_TYPE_FILEXFER))).toBe('new-session request (file transfer)')
+    expect(controlTypeName(newSessionControlType(7))).toBe('new-session request (RPC)')
+    expect(controlTypeName(CONTROL_TYPE_ACK)).toBe('ack')
+    expect(controlTypeName(CONTROL_TYPE_END)).toBe('end-of-session')
+    expect(controlTypeName(0)).toBe('control ping')
+  })
+
+  it('keeps the number when the session type is one it does not know', () => {
+    // A peer can put any number on the wire. The line has to stay readable without inventing a name for
+    // a session type this app does not have.
+    expect(controlTypeName(newSessionControlType(9))).toBe('new-session request (session type 9)')
+  })
+})
+
+describe('controlLine', () => {
+  function controlFrame(type: number, data: Uint8Array, from: string, to: string): DDT2Frame {
+    return {
+      header: {
+        magic: 0x22,
+        seq: 0,
+        sessionId: SESSION_CONTROL,
+        type,
+        checksum: 0,
+        length: data.length,
+        sourceStation: from,
+        destStation: to,
+      },
+      data,
+    }
+  }
+
+  it('reads in one line that the peer answered, the way the 2026-12-04 capture shows it', () => {
+    const ack = controlFrame(CONTROL_TYPE_ACK, encodeSessionAck(4, 6), 'IZ2LXI', 'IZ2LXI-P')
+    expect(controlLine(ack, 'incoming')).toBe('[Control] ← IZ2LXI: ack, 4 → 6 — the peer answered our request')
+  })
+
+  it('prints the same pair when we are the answering side, with the perspective flipped', () => {
+    const ack = controlFrame(CONTROL_TYPE_ACK, encodeSessionAck(4, 6), 'IZ2LXI-P', 'IZ2LXI')
+    expect(controlLine(ack, 'outgoing')).toBe('[Control] → IZ2LXI: ack, 4 → 6 — we answered their request')
+  })
+
+  it('shows the request we sent as a question still open', () => {
+    const request = controlFrame(
+      newSessionControlType(SESSION_TYPE_FILEXFER),
+      encodeNewSessionRequest(4, 'test.txt'),
+      'IZ2LXI-P',
+      'IZ2LXI',
+    )
+    expect(controlLine(request, 'outgoing', 'Radio')).toBe(
+      '[Control] → IZ2LXI: new-session request (file transfer) as session 4 — waiting for an answer via Radio',
+    )
+  })
+
+  it('shows a request that came in as the peer asking us', () => {
+    const request = controlFrame(
+      newSessionControlType(SESSION_TYPE_FILEXFER),
+      encodeNewSessionRequest(4, 'test.txt'),
+      'IZ2LXI',
+      'IZ2LXI-P',
+    )
+    expect(controlLine(request, 'incoming')).toBe(
+      '[Control] ← IZ2LXI: new-session request (file transfer) as session 4 — the peer asked us',
+    )
+  })
+
+  it('names an end-of-session by the id it closes', () => {
+    const end = controlFrame(CONTROL_TYPE_END, encodeSessionEnd(6), 'IZ2LXI', 'IZ2LXI-P')
+    expect(controlLine(end, 'incoming')).toBe('[Control] ← IZ2LXI: end-of-session for session 6')
+  })
+
+  it('reports an ack whose payload cannot be read as unreadable, not as a pair of undefined', () => {
+    // A control frame cut short on the air still has to say what it is; `4 → undefined` would read as a
+    // negotiation with a number that never existed.
+    const truncated = controlFrame(CONTROL_TYPE_ACK, new Uint8Array([4]), 'IZ2LXI', 'IZ2LXI-P')
+    expect(controlLine(truncated, 'incoming')).toBe('[Control] ← IZ2LXI: ack with no pair to read (1 byte(s))')
   })
 })

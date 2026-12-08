@@ -22,6 +22,11 @@ export type IncomingSessionCallback = (
   name: string,
 ) => void
 export type RpcFrameCallback = (frame: DDT2Frame) => Promise<void>
+// Fires for every control-channel frame, in both directions, with the frame as it was read or written.
+// The control session is the one place a field log can say whether a negotiation worked, so every frame
+// on it has to reach the log — which is what this callback is for. Until now the wiring returned before
+// writing an event for these frames, so a peer that answered was visible only in the Sniffer.
+export type ControlFrameCallback = (frame: DDT2Frame, direction: 'incoming' | 'outgoing', portName?: string) => void
 
 interface SessionRecord {
   localId: number
@@ -82,6 +87,7 @@ export class SessionManager {
   private onIncomingSession: IncomingSessionCallback | null = null
   private onRpcFrame: RpcFrameCallback | null = null
   private onOutgoing: ((frame: DDT2Frame, portName?: string) => void) | null = null
+  private onControlFrame: ControlFrameCallback | null = null
   private onMissingRemoteId: ((localId: number, hasRecord: boolean) => void) | null = null
   private isPortConnected: ((portName: string) => boolean) | null = null
 
@@ -94,6 +100,13 @@ export class SessionManager {
   // onFrame callback only ever fires for received frames.
   setOnOutgoing(cb: (frame: DDT2Frame, portName?: string) => void): void {
     this.onOutgoing = cb
+  }
+
+  // Fires for every control-channel frame, in both directions. Control frames are the only way to see
+  // a negotiation on screen, and the outgoing path used to skip them, so this is the hook's handle for
+  // writing the line — the FSM decision and the log line come from the same frame.
+  setOnControlFrame(cb: ControlFrameCallback): void {
+    this.onControlFrame = cb
   }
 
   // Lets outgoing() check a remembered port is still usable before routing a
@@ -166,7 +179,14 @@ export class SessionManager {
 
   private handleControlFrame(frame: DDT2Frame): void {
     const { type, sourceStation, destStation } = frame.header
+
+    // A control frame addressed to a third station is not part of a negotiation we are in, so a line
+    // calling it "the peer answered our request" would be a lie — the reference ignores these too. For
+    // frames addressed to us the line is written before the FSM decides what to do with them: the
+    // negotiation is the fact a field log reads, and an answer that arrives but is not acted on is still
+    // an answer worth seeing.
     if (destStation !== this.station) return
+    this.onControlFrame?.(frame, 'incoming', this.stationPorts.get(sourceStation))
 
     if (type === CONTROL_TYPE_ACK) {
       const parsed = decodeSessionAck(frame.data)
@@ -311,7 +331,11 @@ export class SessionManager {
     // is exactly the confusion the ~0.5 KB upload failure produced. The reference records its transmit
     // timestamps at the real write for the same reason.
     await this.outgoingCallback(frame, resolvedPort)
-    this.onOutgoing?.(frame, resolvedPort)
+    if (frame.header.sessionId === SESSION_CONTROL) {
+      this.onControlFrame?.(frame, 'outgoing', resolvedPort)
+    } else {
+      this.onOutgoing?.(frame, resolvedPort)
+    }
   }
 
   // Negotiates a new stateful session with `destStation` over the control

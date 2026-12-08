@@ -1,4 +1,13 @@
-import type { FileTransferPhase, TransferRowState } from '../types'
+import type { DDT2Frame, FileTransferPhase, TransferRowState } from '../types'
+import {
+  CONTROL_TYPE_ACK,
+  CONTROL_TYPE_END,
+  CONTROL_TYPE_NEW_BASE,
+  CONTROL_TYPE_PING,
+  decodeNewSessionRequest,
+  decodeSessionAck,
+  decodeSessionEnd,
+} from '../engine/control'
 
 // 24-hour clock: an event log and a chat line have to be read at the same precision, and a
 // locale-dependent 12-hour clock makes "14:03" and "2:03 pm" two different things in one session.
@@ -78,4 +87,78 @@ export function phaseHint(phase: FileTransferPhase | TransferRowState): string {
 // line cannot disagree about the same stall.
 export function stallLine(phase: FileTransferPhase | undefined, cause: string): string {
   return phase ? `stalled in phase ${phase} — ${cause}` : cause
+}
+
+// The control channel names as an operator reads them. `type=8` is not a fact: it is the number for
+// "we asked for a session", and the log has to say what happened, because the control channel is the
+// only place a field test can read whether a negotiation worked — which is the first question asked
+// when a transfer sits at 0%.
+const CONTROL_TYPE_NAMES: Record<number, string> = {
+  [CONTROL_TYPE_PING]: 'control ping',
+  [CONTROL_TYPE_END]: 'end-of-session',
+  [CONTROL_TYPE_ACK]: 'ack',
+}
+
+const SESSION_TYPE_NAMES: Record<number, string> = {
+  1: 'general',
+  4: 'socket',
+  5: 'file transfer',
+  6: 'form transfer',
+  7: 'RPC',
+}
+
+export function controlTypeName(type: number): string {
+  if (type >= CONTROL_TYPE_NEW_BASE) {
+    const sessionType = type - CONTROL_TYPE_NEW_BASE
+    const name = SESSION_TYPE_NAMES[sessionType]
+    return `new-session request (${name ?? `session type ${sessionType}`})`
+  }
+  return CONTROL_TYPE_NAMES[type] ?? `control type ${type}`
+}
+
+// One line per control-channel frame, in both directions, and the line has to answer the question a
+// field test is asking at that moment: did the peer reply? For an ack the content that matters is the
+// pair it carries — the id the requester used and the id the answering side picked, which is what
+// decides the session the data blocks travel on — so the pair is printed, not just the type number.
+// A payload that cannot be read is reported as unreadable rather than printed as `undefined`, which is
+// what a truncated control frame would otherwise show.
+export function controlLine(
+  frame: DDT2Frame,
+  direction: 'incoming' | 'outgoing',
+  portName?: string,
+): string {
+  const arrow = direction === 'incoming' ? '←' : '→'
+  const peer = direction === 'incoming' ? frame.header.sourceStation : frame.header.destStation
+  const via = direction === 'outgoing' && portName ? ` via ${portName}` : ''
+
+  switch (frame.header.type) {
+    case CONTROL_TYPE_ACK: {
+      const pair = decodeSessionAck(frame.data)
+      if (!pair) {
+        return `[Control] ${arrow} ${peer}: ack with no pair to read (${frame.data.length} byte(s))${via}`
+      }
+      const answered = direction === 'incoming' ? 'the peer answered our request' : 'we answered their request'
+      return `[Control] ${arrow} ${peer}: ack, ${pair.requesterId} → ${pair.peerId} — ${answered}${via}`
+    }
+
+    case CONTROL_TYPE_END: {
+      const id = decodeSessionEnd(frame.data)
+      const idPart = id === null ? 'an id that could not be read' : `session ${id}`
+      return `[Control] ${arrow} ${peer}: end-of-session for ${idPart}${via}`
+    }
+
+    default: {
+      if (frame.header.type >= CONTROL_TYPE_NEW_BASE) {
+        const request = decodeNewSessionRequest(frame.data)
+        if (!request) {
+          return `[Control] ${arrow} ${peer}: ${controlTypeName(frame.header.type)} with no id to read${via}`
+        }
+        // The perspective is what makes the two directions read differently: one side is asking, the
+        // other is waiting for an answer that may never come.
+        const clause = direction === 'incoming' ? 'the peer asked us' : 'waiting for an answer'
+        return `[Control] ${arrow} ${peer}: ${controlTypeName(frame.header.type)} as session ${request.localId} — ${clause}${via}`
+      }
+      return `[Control] ${arrow} ${peer}: ${controlTypeName(frame.header.type)}${via}`
+    }
+  }
 }

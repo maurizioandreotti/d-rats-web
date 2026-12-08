@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { SessionManager } from './session-mgr'
-import { CONTROL_TYPE_ACK, SESSION_TYPE_FILEXFER, encodeSessionAck } from './control'
+import { CONTROL_TYPE_ACK, SESSION_TYPE_FILEXFER, encodeSessionAck, newSessionControlType } from './control'
 import { SESSION_CONTROL } from './ddt2'
 import type { DDT2Frame } from '../types'
 
@@ -200,6 +200,87 @@ describe('the new-session retry window', () => {
 
       await vi.advanceTimersByTimeAsync(GATE_DELAY_MS + 15000)
       await expect(started).rejects.toThrow(/control-channel requests/)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+// Issue #28: the control channel never reached the Events panel, so a negotiation could only be read in
+// the Sniffer. Two facts have to be pinned here — that every control frame reaches the control callback
+// in both directions, and that the pair an ack carries is the number the rest of the session is addressed
+// with. The panel's line is what the same pair produces, asserted in `EventLog.test.tsx`.
+describe('control-channel frames reaching the log', () => {
+  it('reports the request we sent and the answer we received, one line each, in the right direction', async () => {
+    vi.useFakeTimers()
+    try {
+      const sessionMgr = new SessionManager()
+      sessionMgr.setStation('IZ2LXI-P')
+      sessionMgr.setRetryTiming({ newSessionRetries: 1 })
+
+      const lines: Array<{ direction: string; type: number }> = []
+      sessionMgr.setOutgoingCallback(async () => {})
+      sessionMgr.setOnControlFrame((frame, direction) => {
+        lines.push({ direction, type: frame.header.type })
+      })
+
+      const session = sessionMgr.startSession(SESSION_TYPE_FILEXFER, 'IZ2LXI', 'test.txt')
+      await vi.advanceTimersByTimeAsync(10)
+      expect(lines).toEqual([{ direction: 'outgoing', type: newSessionControlType(SESSION_TYPE_FILEXFER) }])
+
+      await sessionMgr.incoming(controlFrame('IZ2LXI-P', CONTROL_TYPE_ACK, encodeSessionAck(4, 6), 'IZ2LXI'))
+      await expect(session).resolves.toBe(4)
+
+      // One line per frame: the panel must not read the same negotiation as two facts.
+      expect(lines).toEqual([
+        { direction: 'outgoing', type: newSessionControlType(SESSION_TYPE_FILEXFER) },
+        { direction: 'incoming', type: CONTROL_TYPE_ACK },
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not report a control frame addressed to a third station', async () => {
+    const sessionMgr = new SessionManager()
+    sessionMgr.setStation('IZ2LXI-P')
+    const lines: string[] = []
+    sessionMgr.setOnControlFrame((frame, direction) => lines.push(`${direction} ${frame.header.type}`))
+
+    // A pass-through of somebody else's negotiation: calling this "the peer answered our request" would
+    // claim a request we never made, which is the kind of line a field log can be misread from.
+    await sessionMgr.incoming(controlFrame('EA5ABC', CONTROL_TYPE_ACK, encodeSessionAck(4, 6), 'IZ2LXI'))
+
+    expect(lines).toEqual([])
+  })
+
+  it('the pair an ack carries is the id the data frames are addressed with', async () => {
+    vi.useFakeTimers()
+    try {
+      const sessionMgr = new SessionManager()
+      sessionMgr.setStation('IZ2LXI-P')
+      sessionMgr.setRetryTiming({ newSessionRetries: 1 })
+
+      const outgoingFrames: number[] = []
+      sessionMgr.setOutgoingCallback(async (frame) => {
+        outgoingFrames.push(frame.header.sessionId)
+      })
+
+      // `nextSessionId` starts at 4, so this is the same pair the capture shows: our local 4, the peer's 6.
+      const session = sessionMgr.startSession(SESSION_TYPE_FILEXFER, 'IZ2LXI', 'test.txt')
+      await vi.advanceTimersByTimeAsync(10)
+
+      await sessionMgr.incoming(controlFrame('IZ2LXI-P', CONTROL_TYPE_ACK, encodeSessionAck(4, 6), 'IZ2LXI'))
+      await expect(session).resolves.toBe(4)
+
+      // The offer block is written on our local id and has to leave as 6 — the id the peer chose — otherwise
+      // the peer cannot match it to the session it just negotiated.
+      const offer = { ...makeFrame('IZ2LXI'), header: { ...makeFrame('IZ2LXI').header, sessionId: 4 } }
+      await sessionMgr.outgoing(offer)
+
+      // First number is the request itself on the control channel, second the data frame rewritten to the
+      // peer's id.
+      expect(outgoingFrames).toEqual([SESSION_CONTROL, 6])
     } finally {
       vi.useRealTimers()
     }

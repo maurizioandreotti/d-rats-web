@@ -447,6 +447,203 @@ describe('file transfer end-to-end (control handshake + windowed ACK)', () => {
     expect(failures[0]!.phase).toBe('awaiting-block')
   }, 20000)
 
+  // A peer that keeps answering is not a peer that is making progress, and the receive-side watchdog has
+  // to be able to end a transfer against one. `stateful.py`'s deep sleep is `event.wait(IDLE_TIMEOUT)`,
+  // and that event is set by `write()` and by `set_state()` — never by an incoming ACK — so the reference
+  // closes the session while the peer answers every request. The port re-armed the bound on every activity,
+  // including an ACK that acks nothing, and any answer also zeroes the attempt counter, so once our answer
+  // was acknowledged there was nothing left that could end the session; and while the answer was not
+  // acknowledged, every answer reset the counter that the retry cap reads. Against a peer that answers as
+  // fast as it is asked, the passes resolved as microtasks instead of timers, so the loop never yielded to
+  // the timer queue — which is the shape of the suite hang: one detached watchdog with no bound left,
+  // running until the process is killed and starving every other test's timeout.
+  it('bounds the receive-side watchdog against a peer that answers every request', async () => {
+    const sender = makeLinkedStation('W1XH1')
+    const receiver = makeLinkedStation('W1XH2')
+    const idleMs = 2000
+    const fast = { minTimeoutMs: 100, idleTimeoutMs: idleMs, timeoutFloorMs: 100, minRateBps: 100000 }
+    receiver.fileTransfer.setHandshakeTiming(fast)
+    sender.fileTransfer.setHandshakeTiming(fast)
+
+    const failures: FileTransferFailure[] = []
+    receiver.fileTransfer.setOnFailure((failure) => failures.push(failure))
+
+    // The half of the link a stalled download actually shows: the peer reads our requests but never our
+    // answer block, so every answer it can send acks nothing. It is alive on the control channel and dead
+    // on the data channel, which is what a field test reports as "still answering, stuck at 0%".
+    let answeredAt = 0
+    const peerAnswers: number[] = []
+    let requests = 0
+
+    receiver.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== sender.sessionMgr.getStation()) return
+      // Our answer block is the one thing that does not get through.
+      if (frame.header.type === 4 && frame.header.seq === 0) return
+      if (frame.header.type === 5) requests += 1
+      await sender.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await sender.fileTransfer.handleIncoming(frame)
+    })
+    sender.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== receiver.sessionMgr.getStation()) return
+      if (frame.header.type === 1) {
+        if (peerAnswers.length === 0) answeredAt = Date.now()
+        peerAnswers.push(Date.now())
+      }
+      await receiver.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await receiver.fileTransfer.handleIncoming(frame)
+    })
+
+    let sessionId: number | null = null
+    receiver.fileTransfer.setOnOffer((_filename, _size, sid) => {
+      sessionId = sid
+    })
+
+    try {
+      void sender.fileTransfer.sendFile('answers.bin', new Uint8Array([1, 2, 3]), 'W1XH2').catch(() => {})
+
+      // This is not the silence case: the peer answers, and answers more than once, so the bound has to
+      // survive answers that prove nothing.
+      await vi.waitFor(() => expect(peerAnswers.length).toBeGreaterThan(2), { timeout: 4000 })
+      await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 4000 })
+
+      const failure = failures[0]!
+      expect(failure.phase).toBe('awaiting-block')
+      expect(failure.reason).toMatch(/no data block from W1XH1 within \d+s of our answer/)
+      // The count is part of the line because it is the fact that separates the two faults: one answer
+      // means the peer has our answer, several means it is answering without delivering.
+      expect(failure.reason).toMatch(/answered \d+ time\(s\) with an ACK that acks nothing/)
+      // Measured from the first answer, so the elapsed time is the bound itself and not the bound plus
+      // every answer read since. A watchdog re-armed by an answer never gets here.
+      expect(Date.now() - answeredAt).toBeLessThan(2 * idleMs)
+      // The loop must not request on every answer: at a 100 ms pass inside a 2 s bound the honest count is
+      // a few dozen, and a spin loop would be thousands.
+      expect(requests).toBeLessThan(40)
+    } finally {
+      // A red run must not leave the watchdog running: a worker that outlives its test is the failure this
+      // test is reporting, so it has to be stopped even when the assertions do not hold.
+      if (sessionId !== null) receiver.fileTransfer.cancelTransfer(sessionId)
+    }
+  }, 20000)
+
+  // The bound is a window of inactivity, not a limit on how long a transfer may take, so it has to be
+  // armed again from the last progress. A download that is slow but moving is not silence, and a deadline
+  // armed once at the answer kills it while it is still delivering — and the line it prints then names the
+  // wrong fault: "never sent a data block" instead of "carried part of the stream and then stopped", which
+  // is a different fix. The peer's own window is left longer here so the outcome is decided by ours.
+  it('arms the receive-side window again at each block, so a slow download is not read as silence', async () => {
+    const sender = makeLinkedStation('W1YB1')
+    const receiver = makeLinkedStation('W1YB2')
+    const idleMs = 1000
+    // The pass time is what puts the delivery past the window: six blocks is 1.5 s of moving link inside a
+    // 1 s bound, so a deadline that is not re-armed fires while blocks are still arriving.
+    const passMs = 250
+    const stallAfter = 6
+    const blocks = { blockSizeBytes: 128, pipelineBlocks: 2 }
+    receiver.fileTransfer.setBlockParams(blocks)
+    sender.fileTransfer.setBlockParams(blocks)
+    receiver.fileTransfer.setHandshakeTiming({ minTimeoutMs: 250, idleTimeoutMs: idleMs, timeoutFloorMs: 250, minRateBps: 100000 })
+    sender.fileTransfer.setHandshakeTiming({ minTimeoutMs: 250, idleTimeoutMs: 5000, timeoutFloorMs: 250, minRateBps: 100000 })
+
+    const failures: FileTransferFailure[] = []
+    receiver.fileTransfer.setOnFailure((failure) => failures.push(failure))
+
+    const arrived: number[] = []
+    let answeredAt = 0
+    let sessionId: number | null = null
+    receiver.fileTransfer.setOnOffer((_filename, _size, sid) => {
+      sessionId = sid
+    })
+
+    // The handshake and the first blocks get through, then the link goes quiet. The blocks are spaced by
+    // the pass time, which is what puts the stall past the window measured from the answer.
+    sender.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== receiver.sessionMgr.getStation()) return
+      if (frame.header.type === 4 && frame.header.seq !== 0) {
+        if (arrived.length >= stallAfter) return
+        arrived.push(Date.now())
+      }
+      await new Promise((resolve) => setTimeout(resolve, passMs))
+      await receiver.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await receiver.fileTransfer.handleIncoming(frame)
+    })
+
+    receiver.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== sender.sessionMgr.getStation()) return
+      if (frame.header.type === 4 && frame.header.seq === 0) answeredAt = Date.now()
+      await sender.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await sender.fileTransfer.handleIncoming(frame)
+    })
+
+    const original = new Uint8Array(128 * 10)
+    crypto.getRandomValues(original)
+
+    try {
+      void sender.fileTransfer.sendFile('slow.bin', original, 'W1YB2').catch(() => {})
+
+      await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 6000 })
+
+      // All six blocks arrived, more than the window measures, so the transfer was allowed to keep going
+      // while it was making progress — and the stall it did report is the one that follows progress.
+      expect(arrived.length).toBe(stallAfter)
+      const failure = failures[0]!
+      expect(failure.phase).toBe('transferring')
+      expect(failure.reason).toMatch(/carried 6 block\(s\) .*and then stopped/)
+      expect(failure.reason).toMatch(/within \d+s of the last block we received/)
+      // The elapsed time is the window from the last block, not from the answer: a deadline armed once at
+      // the answer fires four passes earlier, so the total is shorter than the delivery time plus the window.
+      const fromLastBlock = Date.now() - arrived[stallAfter - 1]!
+      expect(fromLastBlock).toBeGreaterThanOrEqual(idleMs)
+      expect(fromLastBlock).toBeLessThan(idleMs + passMs * 3)
+      expect(Date.now() - answeredAt).toBeGreaterThanOrEqual(idleMs + stallAfter * passMs)
+    } finally {
+      if (sessionId !== null) receiver.fileTransfer.cancelTransfer(sessionId)
+    }
+  }, 20000)
+
+  // The same rule on the send side, where it is the one a field test most often needs: a link that is slow
+  // but moving must not be ended by the idle window. With a pass time that puts the transfer past the
+  // window, a deadline armed once at the start reports a working transfer as "the peer stopped answering"
+  // while the peer answered every pass — which is the wrong diagnosis, because the peer was answering.
+  it('lets a send that keeps making progress outlast the idle window', async () => {
+    const sender = makeLinkedStation('W1YC1')
+    const receiver = makeLinkedStation('W1YC2')
+    const passMs = 250
+    const blocks = { blockSizeBytes: 128, pipelineBlocks: 2 }
+    sender.fileTransfer.setBlockParams(blocks)
+    receiver.fileTransfer.setBlockParams(blocks)
+    sender.fileTransfer.setHandshakeTiming({ minTimeoutMs: 250, idleTimeoutMs: 1000, timeoutFloorMs: 250, minRateBps: 100000 })
+    receiver.fileTransfer.setHandshakeTiming({ minTimeoutMs: 250, idleTimeoutMs: 5000, timeoutFloorMs: 250, minRateBps: 100000 })
+
+    const failures: FileTransferFailure[] = []
+    sender.fileTransfer.setOnFailure((failure) => failures.push(failure))
+
+    const passes: number[] = []
+    sender.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== receiver.sessionMgr.getStation()) return
+      if (frame.header.type === 5) passes.push(Date.now())
+      await new Promise((resolve) => setTimeout(resolve, passMs))
+      await receiver.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await receiver.fileTransfer.handleIncoming(frame)
+    })
+    receiver.sessionMgr.setOutgoingCallback(async (frame: DDT2Frame) => {
+      if (frame.header.destStation !== sender.sessionMgr.getStation()) return
+      await sender.sessionMgr.incoming(frame)
+      if (frame.header.sessionId !== SESSION_CONTROL) await sender.fileTransfer.handleIncoming(frame)
+    })
+
+    const original = new Uint8Array(128 * 10)
+    crypto.getRandomValues(original)
+    const startedAt = Date.now()
+
+    await sender.fileTransfer.sendFile('moving.bin', original, 'W1YC2')
+
+    // Ten blocks in a window of two is five passes, and at 250 ms per pass the transfer runs longer than
+    // the window. It finished because progress kept re-arming the bound.
+    expect(failures).toHaveLength(0)
+    expect(passes.length).toBeGreaterThan(4)
+    expect(Date.now() - startedAt).toBeGreaterThan(1000)
+  }, 20000)
+
   it('retransmits a block lost on the air once per backoff, not once per answer', async () => {
     const stationA = makeLinkedStation('W1LLL')
     const stationB = makeLinkedStation('W1MMM')

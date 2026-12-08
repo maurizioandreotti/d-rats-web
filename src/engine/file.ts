@@ -96,6 +96,13 @@ export const RATE_MEASURE_MIN_BYTES = 300
 // each block gets its own wait. The two bounds have to be reported as two numbers or a field
 // log cannot be compared with the peer's debug output.
 export const FILE_BLOCK_ACK_TIMEOUT_MS = 120000
+// Sentinel for a wait that only a data block can satisfy. Block numbers are 0-255, so no answer can
+// match it: after our answer has been acknowledged the worker has nothing left to send or re-request,
+// and its pass is the reference's `event.wait(IDLE_TIMEOUT)` — a timer. A wait that a peer's answer
+// can resolve is a microtask, and a loop whose every pass is a microtask never yields to the timer
+// queue, so the backoff and the idle bound both stop working while the loop runs. Keeping the pass on
+// a timer is what makes the bound fire against a peer that answers every request.
+const DATA_ONLY_SEQ = -1
 
 // `is_timeout()`, in milliseconds, for the pass that is about to be waited out. It is not one
 // number: the first wait for a window is the rate estimate with the 12 s floor, and from the
@@ -309,8 +316,11 @@ interface TransferState {
   framesSeen: number
   undecodable: Map<DecodeFailureReason, number>
   // The last answer the peer gave, in the form that changes the diagnosis: an empty ACK
-  // proves it reads us, no answer at all proves it does not.
+  // proves it reads us, no answer at all proves it does not. `answers` is how many there
+  // were, because a peer that answers every request is not a peer that is delivering, and
+  // a line that only says "answered" cannot tell one answer from forty.
   lastAnswer: 'empty_ack' | 'acked' | 'silent' | null
+  answers: number
   // stateful.py's `__full_acks`: the window is not the configured number but that number
   // plus this counter, which grows while an ACK leaves blocks outstanding and shrinks when
   // an ACK covers everything or a request has to be asked again. A fixed window cannot show
@@ -420,6 +430,7 @@ export class FileTransferEngine {
       framesSeen: 0,
       undecodable: new Map(),
       lastAnswer: null,
+      answers: 0,
       fullAcks: 0,
       retries: 0,
       transferred: 0,
@@ -656,9 +667,10 @@ export class FileTransferEngine {
       )
     }
     if (state.lastAnswer === 'empty_ack') {
-      return 'the peer kept answering with an ACK that acks nothing, so it never received our answer block'
+      return `the peer answered ${state.answers} time(s) with an ACK that acks nothing, so it never received our answer block`
     }
     if (state.lastAnswer === 'silent') return 'nothing answered during the wait'
+    if (state.answers > 0) return `the peer answered ${state.answers} time(s) but never sent a data block`
     return 'the peer answered but never sent a data block'
   }
 
@@ -731,6 +743,7 @@ export class FileTransferEngine {
     const state = this.activeTransfers.get(sessionId)
     if (state && activity.kind !== 'data') {
       state.lastAnswer = activity.acked.size > 0 ? 'acked' : activity.kind === 'ack' ? 'empty_ack' : 'silent'
+      state.answers += 1
     }
 
     // The waiter decides whether this activity is progress; an ack for nothing is an
@@ -1027,19 +1040,29 @@ export class FileTransferEngine {
   // so the backoff never applies and the worker spins (seen as a process pinned at 100%
   // CPU with nothing reported). The timeout path still carries `frameSeen`, so an empty
   // ack can be reported as `empty_ack` rather than silence.
+  // An answer that arrived before the wait was registered is still an answer, but reading it has to go
+  // through the timer queue. Resolving it in the same microtask chain makes every pass a microtask, and a
+  // peer that answers as fast as it is asked then keeps the loop out of the timer queue altogether: the
+  // backoff and the idle bound are both timers, so neither can fire while the loop runs — which is how a
+  // worker pins a process at 100% CPU and reports nothing. The reference cannot do this because its pass
+  // is `event.wait(timeout)`: the wait is always a timer, and only `write()` or `set_state()` wake it.
+  private yieldTo(settle: () => void): void {
+    setTimeout(settle, 0)
+  }
+
   private waitForAck(state: TransferState, wanted: number[], timeoutMs: number): Promise<AckInbox> {
     const sessionId = state.sessionId
     const inbox = this.pendingAcked.get(sessionId)
     if (inbox && covers(inbox.seqs, wanted)) {
       this.pendingAcked.delete(sessionId)
-      return Promise.resolve(inbox)
+      return new Promise((resolve) => this.yieldTo(() => resolve(inbox)))
     }
 
     return new Promise((resolve) => {
       const settle = (result: AckInbox): void => {
         this.ackWaiters.delete(sessionId)
         clearTimeout(timer)
-        resolve(result)
+        this.yieldTo(() => resolve(result))
       }
       const timer = setTimeout(
         () => settle(this.pendingAcked.get(sessionId) ?? { seqs: new Set(), frameSeen: false, bytes: 0 }),
@@ -1059,7 +1082,7 @@ export class FileTransferEngine {
     const already = this.pendingActivity.get(sessionId)
     if (already && (already.kind === 'data' || already.acked.has(wantedSeq))) {
       this.pendingActivity.delete(sessionId)
-      return Promise.resolve(already)
+      return new Promise((resolve) => this.yieldTo(() => resolve(already)))
     }
 
     return new Promise((resolve) => {
@@ -1072,7 +1095,7 @@ export class FileTransferEngine {
         // actually arrives, so a pass whose wait merely elapsed keeps re-requesting instead of
         // putting the block back on the air.
         this.pendingActivity.delete(sessionId)
-        resolve(activity)
+        this.yieldTo(() => resolve(activity))
       }
       const timer = setTimeout(() => settle(this.pendingActivity.get(sessionId) ?? { kind: 'nothing', acked: new Set<number>() }), timeoutMs)
 
@@ -1087,14 +1110,14 @@ export class FileTransferEngine {
     const already = this.pendingReplies.get(sessionId)
     if (already) {
       this.pendingReplies.delete(sessionId)
-      return Promise.resolve(already)
+      return new Promise((resolve) => this.yieldTo(() => resolve(already)))
     }
 
     return new Promise((resolve) => {
       const settle = (reply: Uint8Array | null): void => {
         this.dataWaiters.delete(sessionId)
         clearTimeout(timer)
-        resolve(reply)
+        this.yieldTo(() => resolve(reply))
       }
       const timer = setTimeout(() => settle(null), timeoutMs)
 
@@ -1148,7 +1171,7 @@ export class FileTransferEngine {
     let answered = 0
     let reported = false
     let waitingForAck = false
-    const deadline = Date.now() + this.idleTimeoutMs
+    let deadline = Date.now() + this.idleTimeoutMs
 
     const queueNext = (): void => {
       const limit = this.windowLimit(state)
@@ -1282,6 +1305,12 @@ export class FileTransferEngine {
       if (ackedNow > 0) {
         state.transferred += ackedNow
         this.reportProgress(state)
+        // The bound is a window of inactivity, not a limit on how long a transfer may take: the
+        // reference arms its deep sleep again at every pass, so a link that keeps acknowledging blocks
+        // is never ended by it. Measuring the bound from the last progress is also the only way the
+        // failure line's "for Ns" can be read as true — a fixed deadline measured from the start would
+        // end a slow but working transfer and report it as silence.
+        deadline = Date.now() + this.idleTimeoutMs
       }
 
       // stateful.py's accounting: recv_blocks() clears waiting_for_ack and zeros
@@ -1499,10 +1528,12 @@ export class FileTransferEngine {
   // a field test sees as a row stuck at 0% and cannot explain.
   private async awaitFirstBlock(state: TransferState, answerSeq: number, answer: Uint8Array): Promise<void> {
     // IDLE_TIMEOUT is one bound for the whole receive phase, not only for the first block: the
-    // worker's `event.wait(self.IDLE_TIMEOUT)` is woken by any activity and armed again from that
-    // moment, so a stall before the first block and a stall after three of them are the same fault.
-    // A watchdog that stops at the first block is what leaves a partially received download with no
-    // cause in the log, and the prefix the peer already holds is never written.
+    // worker's `event.wait(self.IDLE_TIMEOUT)` covers the whole file, so a stall before the first
+    // block and a stall after three of them are the same fault. A watchdog that stops at the first
+    // block is what leaves a partially received download with no cause in the log, and the prefix
+    // the peer already holds is never written. What arms the bound again is progress, not an answer:
+    // the event is set by `write()` and by `set_state()`, never by an incoming ACK, so a peer that
+    // answers forever without delivering keeps the same deadline running to the end.
     let idleDeadline = Date.now() + this.idleTimeoutMs
     // The cause names what the wire actually did during the wait, not what a timeout would
     // imply: "the peer stopped answering" is only true when nothing answered, and on the real
@@ -1510,7 +1541,7 @@ export class FileTransferEngine {
     // different fault, with a different fix.
     const idleReason = (cause: string) =>
       `no data block from ${state.destStation} within ${Math.round(this.idleTimeoutMs / 1000)}s of ${
-        state.receivedBytes === 0 ? 'our answer' : 'the last activity here'
+        state.receivedBytes === 0 ? 'our answer' : 'the last block we received'
       } ` +
       `(${cause}; what arrived here: ${this.wireObservation(state)}; ` +
       `we read blocks of ${this.blockSize} bytes, so the peer has to be configured with the same value)`
@@ -1569,20 +1600,24 @@ export class FileTransferEngine {
 
       const activity = await this.waitForActivity(
         state.sessionId,
-        answerSeq,
+        answerAcked ? DATA_ONLY_SEQ : answerSeq,
         answerAcked ? remaining : Math.min(remaining, this.minTimeoutMs * (attempt + 1)),
       )
       if (this.isCancelled(state) || !receiving()) return
 
-      // The bound is armed again only when something actually happened. A pass whose wait simply
-      // elapsed is `event.wait(IDLE_TIMEOUT)` returning with the event unset, which is the worker's
-      // "Session timed out!" branch — re-arming the deadline on our own timeout is what makes the
-      // watchdog never fire on a silent link.
-      if (activity.kind !== 'nothing') idleDeadline = Date.now() + this.idleTimeoutMs
-
-      // A data block is progress, not an answer: `deliverInOrder` owns the bytes and the phase from
-      // here, and the only thing this loop still does is keep the idle bound alive.
-      if (activity.kind === 'data') continue
+      // Only progress re-arms the bound. The reference's deep sleep is `event.wait(IDLE_TIMEOUT)`,
+      // and the event is set by `write()` and by `set_state()` — never by an incoming ACK — so a
+      // peer that answers every request without delivering anything leaves the bound running the
+      // whole time and the session closes at the bound. Re-arming on an answer made the bound
+      // unfireable against exactly the peer a field test reports as "still answering": with the
+      // retry cap already out of the way once our answer is acked, nothing else could end the
+      // session, so the watchdog ran until the process was killed.
+      // A data block is also the only thing here that is progress: `deliverInOrder` owns the bytes
+      // and the phase from that point, and this loop keeps the bound alive and nothing else.
+      if (activity.kind === 'data') {
+        idleDeadline = Date.now() + this.idleTimeoutMs
+        continue
+      }
 
       if (activity.acked.has(answerSeq)) {
         answerAcked = true

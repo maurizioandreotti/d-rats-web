@@ -66,16 +66,30 @@ Set build command `npm run build`, output directory `dist`, Node 20. No env vars
 
 ## Ratflector Bridge Deployment
 
-Browsers cannot open raw TCP to ratflectors — the Python asyncio bridge proxies WS→TCP (`ratflector-bridge.py:1`):
+Browsers cannot open raw TCP to ratflectors — the Python asyncio bridge proxies WS→TCP (`ratflector-bridge.py:1`). It is the only external component the ratflector path needs, and it runs on the operator's own machine: a public `wss://` bridge was evaluated and rejected, because it would put the DDT2 traffic on a third-party host and add an ops dependency to a tool meant for deployed/emergency scenarios.
 
 ```bash
-python3 ratflector-bridge.py --host 0.0.0.0 --port 9001
-# D-RATS Web: bridgeUrl default ws://localhost:9001 at src/engine/ratflector.ts:40
+python3 ratflector-bridge.py --host 127.0.0.1 --port 9001
 ```
+
+Then in the app, configure a port of type `ratflector` (Config → ports): host, TCP port 9000, your callsign, and the bridge URL (`bridgeUrl`, default `ws://localhost:9001`, configurable per port at `src/engine/ratflector.ts:40`). Serve the app from `http://localhost` (or any plain-HTTP origin): from an **HTTPS** page a `ws://` bridge is blocked as mixed content, and the app names that cause instead of failing generically.
 
 * Keep it on `127.0.0.1` unless you intentionally expose it — it has no auth of its own (ratflector auth is proxied).
 * WSL2: do **not** use `ws://localhost:9001` from Windows Chrome — use `ws://<WSL-VM-IP>:9001` (`AGENTS.md:99`).
-* The bridge handles WS framing (`WebSocketFrame.encode/read_frame :33`), the `101 Switching Protocols` upgrade (`:133`), and bidirectional `ws_to_tcp`/`tcp_to_ws` via `asyncio.gather` (`:238`).
+* The bridge handles WS framing (`WebSocketFrame.encode/read_frame :33`), the `101 Switching Protocols` upgrade (`:133`), and bidirectional `ws_to_tcp`/`tcp_to_ws` via `asyncio.gather` (`:238`). Its log prints every frame in both directions — the fastest way to see what actually went over the wire in a field test.
+* The WebSocket handshake is pinned by `test_ratflector_bridge.py` against the **published** RFC 6455 section 1.2 vector, not a recomputation: a self-consistent test once passed while the bridge's accept GUID was wrong and every strict client (browser, Node) rejected the `101`. Run it (`python3 -m unittest test_ratflector_bridge`) after touching the bridge.
+
+### Verified end-to-end (2026-12-17)
+
+Against the live hub `sttammany.ratflector.com:9000`, from a real browser through a local bridge:
+
+* connect and ratflector auth (`100 Authentication not required`), PING ALL, real hub traffic heard (stations appearing in the list, a message addressed to us);
+* **file transfer**: a 4190-byte file sent by a headless peer running the reference D-RATS 0.4.2 stack arrived in the browser **byte-identical (sha256 match)**, row `Complete 100%`, through the usual control-channel session + offer + windowed REQACK/ACK. The block size has to be configured the same on both ends — it is not negotiated on the wire. The reverse direction (app sending to a reference-stack peer) is unit-tested against itself but not yet exercised over ratflector against the reference stack.
+
+Two operational facts from that run:
+
+* **The hub closes idle connections.** After ~35 minutes without traffic the port reads `Connection closed (remote)`; the bridge does not reconnect by itself — click **Connect** again. It is the hub's timeout, not an app or bridge fault.
+* A reference-stack peer that has finished receiving tears its session down, and its log then reports `Failed to send file (incomplete)` plus a `KeyError` on the end-of-session echo. That is the reference's shutdown race, not lost bytes — judge the transfer by the receiver's checksums, not by the sender's last line.
 
 ## Vite PWA Details (`vite.config.ts:8`)
 

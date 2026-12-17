@@ -197,6 +197,8 @@ Raw frame: struct.pack("!BHBBHH8s8s", magic, seq, session, type, checksum, lengt
   answered on 9000, 2 timed out, 1 no longer resolves. `ref.d-rats.com`, the historical world-wide
   ratflector, does not resolve, so it is no longer the default host (`sewx.ratflector.com` is).
   Reachability shown in the UI is that point-in-time probe: a browser page cannot re-check it over TCP.
+- **Verified end-to-end on 2026-12-17** against the live hub `sttammany.ratflector.com:9000` from a real browser through a local bridge: connect/auth, PING ALL, heard stations, chat, and a 4190-byte file received **byte-identical (sha256)** from a headless peer running the reference D-RATS 0.4.2 stack (control session + offer + windowed REQACK/ACK). The reverse direction (app sending to a reference peer) is unit-tested against itself but not yet exercised over ratflector against the reference stack.
+- The hub **closes idle connections** (~35 min observed): the port reads `Connection closed (remote)` and needs a manual **Connect** — not an app or bridge fault. The runbook and this failure mode live in `docs/deployment.md` → "Ratflector Bridge Deployment" and `docs/wiki/troubleshooting.md`.
 
 ### Station Name Handling
 - `trimCallsign()` strips only tilde padding (0x7E) from 8-byte fields, matching the Python D-RATS decoder exactly — nulls/spaces are intentionally left untouched so a field that legitimately contains one isn't mangled

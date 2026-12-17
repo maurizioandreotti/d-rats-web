@@ -1469,8 +1469,9 @@ export class FileTransferEngine {
   }
 
   // Accepts a pending incoming offer and tells the sender to start streaming
-  // data. Resuming a partial download isn't implemented (no persisted partial
-  // state across sessions), so this always replies "OK".
+  // data. A `<name>.part` left by an earlier session makes the answer
+  // "RESUME:<offset>" instead of "OK" — see readPartial() below and the
+  // resumed-download tests in file-transfer.test.ts.
   async acceptOffer(sessionId: number): Promise<void> {
     const state = this.activeTransfers.get(sessionId)
     // Accept both 'awaiting-offer' (offer just arrived, auto-ack) and

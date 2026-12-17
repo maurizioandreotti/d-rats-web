@@ -4,7 +4,7 @@
 Port the D-RATS GTK desktop application to a browser-based PWA using React + TypeScript and Web Serial API. No backend server — runs entirely in the browser for emergency/deployed scenarios without internet.
 
 ## Repository
-- **GitHub**: `github.com/maurizioandreotti/d-rats-web` (private)
+- **GitHub**: `github.com/maurizioandreotti/d-rats-web` (public)
 - The original Python D-RATS codebase (`../d-rats/`) is used for **reference/inspiration only**
 - **No file, no snippet, no comment** from the original codebase is to be committed to this repo
 - All TypeScript implementation is a clean-sheet rewrite based on understanding of the protocol, not translation of the Python source

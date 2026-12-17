@@ -6,6 +6,10 @@ dist/
 support-material/
 session-*.md
 
+# Sorgenti di confronto (D-RATS Python 2/3, aether-dv): solo riferimento locale
+# per lo sviluppo, mai nel repo. Vedi sorgenti-confronto/README.md.
+sorgenti-confronto/
+
 # FTP credentials for innwww. Read by the deploy script; must never reach the repo,
 # so it stays a local file referenced from AGENTS.md rather than a committed one.
 ftp_credentials.json

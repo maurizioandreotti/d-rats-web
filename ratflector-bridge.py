@@ -21,7 +21,11 @@ import hmac
 import os
 import sys
 
-WEBSOCKET_GUID = b'258EAFA5-E914-47DA-95CA-5AB5F737AA46'
+# RFC 6455 section 1.3: the accept value is SHA-1 of the client key concatenated
+# with this exact GUID. A wrong GUID here makes every strict client (browser,
+# Node) reject the handshake with "Incorrect Sec-WebSocket-Accept", while a
+# self-consistent test passes — the vector in test_ratflector_bridge.py pins it.
+WEBSOCKET_GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 BUF_SIZE = 65536
 
 

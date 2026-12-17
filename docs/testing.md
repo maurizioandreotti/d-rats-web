@@ -98,6 +98,7 @@ Real radios and ratflectors are not emulated in unit tests:
 
 * **Serial**: connect an ICOM D-STAR (see `docs/wiki/radio-setup.md`), watch `Sniffer` (`src/components/SnifferPanel.tsx:1`) RX/TX hex and `Event Log` (`src/store/event-store.ts:3`), verify chat `CQCQCQ`, ping, and `$$CRC` GPS → station pin on the map.
 * **Ratflector**: run `ratflector-bridge.py --port 9001`, configure a second port as `ratflector` type pointing at `ws://localhost:9001` (on WSL2 use `ws://<VM-IP>:9001` at `src/engine/ratflector.ts:40`), verify `onStatus` `connecting→connected`.
+* **Bridge handshake**: `test_ratflector_bridge.py` (`python3 -m unittest test_ratflector_bridge`, also run in CI) covers the bridge without network: the accept value against the published RFC 6455 section 1.2 vector, the banner relayed over loopback, and the `ERROR:`-frame contract for an unreachable target. It pins the *published* constant on purpose — a self-consistent test once passed while the bridge's GUID was wrong and every browser rejected the 101.
 * **File transfer to Python peer**: not yet verified (`AGENTS.md:132` — self-to-self is covered, real-peer interop is pending).
 
 ## CI (`.github/workflows/ci.yml`)
@@ -117,6 +118,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run test
+      - run: python3 -m unittest test_ratflector_bridge
       - run: npm run lint
       - run: npm run build
 ```

@@ -2,7 +2,7 @@
 """Minimal WebSocket echo server for testing browser connectivity."""
 import asyncio, hashlib, base64, struct
 
-GUID = b'258EAFA5-E914-47DA-95CA-5AB5F737AA46'
+GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'  # RFC 6455 section 1.3
 
 def accept_key(key: str) -> str:
     return base64.b64encode(hashlib.sha1(key.encode() + GUID).digest()).decode()
@@ -105,4 +105,5 @@ async def main():
     async with srv:
         await srv.serve_forever()
 
-asyncio.run(main())
+if __name__ == '__main__':
+    asyncio.run(main())

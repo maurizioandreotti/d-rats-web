@@ -184,6 +184,7 @@ Raw frame: struct.pack("!BHBBHH8s8s", magic, seq, session, type, checksum, lengt
 
 ### Ratflector Bridge
 - `ratflector-bridge.py` — asyncio WebSocket-to-TCP proxy
+- The handshake is pinned by `test_ratflector_bridge.py` (`python3 -m unittest test_ratflector_bridge`, run in CI too): the accept value against the published RFC 6455 section 1.2 vector, the banner relay, and the `ERROR:`-frame contract. The bridge once shipped with a wrong GUID constant — the mistake is self-concealing, because a test that recomputes the expected accept with the same constant agrees with the bridge while every strict client (browser, Node) rejects the 101 — which is why the test trusts the published vector, not a recomputation.
 - Connects to ratflector server (TCP) from browser via WebSocket
 - WSL2 issue: localhost proxy breaks WebSocket upgrades — use WSL2 VM IP directly
 - `connect()` rejects with the actual cause rather than a generic "bridge not reachable":
